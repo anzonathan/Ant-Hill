@@ -1,0 +1,41 @@
+agents:
+  - id: agent_1
+    type: rover
+    start: [0, 0]
+    battery: 100
+  - id: agent_2
+    type: rover
+    start: [5, 0]
+    battery: 100
+  - id: agent_3
+    type: rover
+    start: [2, 2]
+    battery: 100
+
+zones:
+  warehouse_a:
+    x: 10
+    y: 5
+    type: target
+  warehouse_b:
+    x: 15
+    y: 8
+    type: target
+  red_zone:
+    x: 7
+    y: 3
+    type: no_go
+  charging:
+    x: 0
+    y: 10
+    type: resource
+
+obstacles:
+  - type: wall
+    from: [3, 0]
+    to: [3, 8]
+
+llm:
+  provider: ollama
+  model: ibm/granite4:3b
+  base_url: http://host.docker.internal:11434
