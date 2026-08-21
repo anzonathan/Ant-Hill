@@ -1,0 +1,11 @@
+node_modules/
+.vite/
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+dist/
+build/
+*.egg-info/
+.clangd/
+compile_commands.json
