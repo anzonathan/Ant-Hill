@@ -50,4 +50,4 @@ obstacles:
 llm:
   provider: ollama
   model: gemma3:1b
-  base_url: http://host.docker.internal:11434
+  base_url: http://192.168.0.114:11434
