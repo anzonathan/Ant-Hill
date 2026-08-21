@@ -56,6 +56,72 @@
         </collision>
       </link>
 
+      <link name="wall_north">
+        <visual name="wall_north_visual">
+          <pose>12 14 1.5 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.2 8 3</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.5 0.3 0.2 1</ambient>
+          </material>
+        </visual>
+        <collision name="wall_north_collision">
+          <pose>12 14 1.5 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.2 8 3</size>
+            </box>
+          </geometry>
+        </collision>
+      </link>
+
+      <link name="wall_west">
+        <visual name="wall_west_visual">
+          <pose>0 8 1.5 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>16 0.2 3</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.5 0.3 0.2 1</ambient>
+          </material>
+        </visual>
+        <collision name="wall_west_collision">
+          <pose>0 8 1.5 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>16 0.2 3</size>
+            </box>
+          </geometry>
+        </collision>
+      </link>
+
+      <link name="wall_east">
+        <visual name="wall_east_visual">
+          <pose>15 8 1.5 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>16 0.2 3</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.5 0.3 0.2 1</ambient>
+          </material>
+        </visual>
+        <collision name="wall_east_collision">
+          <pose>15 8 1.5 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>16 0.2 3</size>
+            </box>
+          </geometry>
+        </collision>
+      </link>
+
       <link name="zone_red">
         <visual name="zone_red_visual">
           <pose>7 3 0.01 0 0 0</pose>
@@ -116,7 +182,7 @@
     <model name="agent_1">
       <static>false</static>
       <pose>0 0 0.3 0 0 0</pose>
-      <link name="body">
+      <link name="base_link">
         <visual name="body_visual">
           <geometry>
             <cylinder>
@@ -150,7 +216,7 @@
     <model name="agent_2">
       <static>false</static>
       <pose>5 0 0.3 0 0 0</pose>
-      <link name="body">
+      <link name="base_link">
         <visual name="body_visual">
           <geometry>
             <cylinder>
@@ -181,7 +247,7 @@
     <model name="agent_3">
       <static>false</static>
       <pose>2 2 0.3 0 0 0</pose>
-      <link name="body">
+      <link name="base_link">
         <visual name="body_visual">
           <geometry>
             <cylinder>
@@ -204,6 +270,99 @@
       </link>
       <plugin name="agent_3_diff_drive" filename="libgazebo_ros_diff_drive.so">
         <ros><namespace>/agent_3</namespace></ros>
+        <odometry_topic>/odom</odometry_topic>
+        <robot_base_frame>base_link</robot_base_frame>
+      </plugin>
+    </model>
+
+    <model name="agent_4">
+      <static>false</static>
+      <pose>10 2 0.3 0 0 0</pose>
+      <link name="base_link">
+        <visual name="body_visual">
+          <geometry>
+            <cylinder>
+              <radius>0.3</radius>
+              <length>0.5</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>1 0.5 0 1</ambient>
+          </material>
+        </visual>
+        <collision name="body_collision">
+          <geometry>
+            <cylinder>
+              <radius>0.3</radius>
+              <length>0.5</length>
+            </cylinder>
+          </geometry>
+        </collision>
+      </link>
+      <plugin name="agent_4_diff_drive" filename="libgazebo_ros_diff_drive.so">
+        <ros><namespace>/agent_4</namespace></ros>
+        <odometry_topic>/odom</odometry_topic>
+        <robot_base_frame>base_link</robot_base_frame>
+      </plugin>
+    </model>
+
+    <model name="agent_5">
+      <static>false</static>
+      <pose>8 10 0.3 0 0 0</pose>
+      <link name="base_link">
+        <visual name="body_visual">
+          <geometry>
+            <cylinder>
+              <radius>0.3</radius>
+              <length>0.5</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>0 1 0.5 1</ambient>
+          </material>
+        </visual>
+        <collision name="body_collision">
+          <geometry>
+            <cylinder>
+              <radius>0.3</radius>
+              <length>0.5</length>
+            </cylinder>
+          </geometry>
+        </collision>
+      </link>
+      <plugin name="agent_5_diff_drive" filename="libgazebo_ros_diff_drive.so">
+        <ros><namespace>/agent_5</namespace></ros>
+        <odometry_topic>/odom</odometry_topic>
+        <robot_base_frame>base_link</robot_base_frame>
+      </plugin>
+    </model>
+
+    <model name="agent_6">
+      <static>false</static>
+      <pose>14 12 0.3 0 0 0</pose>
+      <link name="base_link">
+        <visual name="body_visual">
+          <geometry>
+            <cylinder>
+              <radius>0.3</radius>
+              <length>0.5</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>0.8 0.2 0.8 1</ambient>
+          </material>
+        </visual>
+        <collision name="body_collision">
+          <geometry>
+            <cylinder>
+              <radius>0.3</radius>
+              <length>0.5</length>
+            </cylinder>
+          </geometry>
+        </collision>
+      </link>
+      <plugin name="agent_6_diff_drive" filename="libgazebo_ros_diff_drive.so">
+        <ros><namespace>/agent_6</namespace></ros>
         <odometry_topic>/odom</odometry_topic>
         <robot_base_frame>base_link</robot_base_frame>
       </plugin>

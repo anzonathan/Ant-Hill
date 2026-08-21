@@ -11,6 +11,18 @@ agents:
     type: rover
     start: [2, 2]
     battery: 100
+  - id: agent_4
+    type: rover
+    start: [10, 2]
+    battery: 100
+  - id: agent_5
+    type: rover
+    start: [8, 10]
+    battery: 100
+  - id: agent_6
+    type: rover
+    start: [14, 12]
+    battery: 100
 
 zones:
   warehouse_a:
@@ -37,5 +49,5 @@ obstacles:
 
 llm:
   provider: ollama
-  model: ibm/granite4:3b
+  model: gemma3:1b
   base_url: http://host.docker.internal:11434
