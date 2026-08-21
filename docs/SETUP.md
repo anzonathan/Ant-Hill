@@ -22,17 +22,39 @@ pnpm dev
 
 ---
 
-## Ubuntu - Gazebo 3D Simulation
+## Ubuntu VM - Gazebo 3D Simulation
 
-### Prerequisites
+> **Note:** ROS2 Humble requires Ubuntu 22.04. If you're on Ubuntu 25.x (resolute), use Docker.
 
-- Ubuntu 22.04+
-- ROS2 Humble
-- Gazebo Fortress
-- Python 3.10+
-- Ollama
+### Option A: Docker (Recommended for Ubuntu 25.x)
 
-### Install ROS2 + Gazebo
+```bash
+# Install Docker
+sudo apt update
+sudo apt install -y docker.io
+sudo usermod -aG docker $USER
+newgrp docker
+
+# Run ROS2 Humble container
+docker run -it --name ros2_env \
+  -v ~/Hive:/root/Hive \
+  ros:humble-desktop bash
+
+# Inside container:
+apt update
+apt install -y python3-pip
+pip install networkx pyyaml
+
+# Build ROS2 package
+cd /root/Hive/src/ros2_nodes
+colcon build
+source install/setup.bash
+
+# Launch Gazebo
+ros2 launch hive_mind gazebo_warehouse.launch.py
+```
+
+### Option B: Native (Ubuntu 22.04 only)
 
 ```bash
 sudo apt update
@@ -40,32 +62,20 @@ sudo apt install -y ros-humble-desktop ros-humble-gazebo-ros-pkgs
 source /opt/ros/humble/setup.bash
 ```
 
-### Install Ollama
+### Connect to Mac's Ollama
 
 ```bash
+# On Mac - start Ollama on all interfaces:
+OLLAMA_HOST=0.0.0.0 ollama serve
+
+# On Ubuntu VM - update agents.yaml:
+# base_url: http://192.168.0.114:11434
+
+# Or run Ollama locally on Ubuntu:
 curl -fsSL https://ollama.com/install.sh | sh
-ollama pull gemma3:1b
-ollama serve
+ollama serve &
+# Then use base_url: http://localhost:11434
 ```
-
-### Build ROS2 Package
-
-```bash
-cd src/ros2_nodes
-colcon build
-source install/setup.bash
-```
-
-### Launch Gazebo
-
-```bash
-ros2 launch hive_mind gazebo_warehouse.launch.py
-```
-
-This starts:
-- Gazebo with warehouse world
-- 6 robot agents
-- Hive Brain orchestrator
 
 ---
 
@@ -138,3 +148,5 @@ llm:
 | Ollama timeout | `curl http://localhost:11434` |
 | Port 8000 in use | `lsof -i :8000` then kill |
 | pnpm: command not found | `npm install -g pnpm` |
+| Ubuntu 25.x can't find ros-humble | Use Docker: `docker run -it ros:humble-desktop bash` |
+| Ollama not reachable from VM | `OLLAMA_HOST=0.0.0.0 ollama serve` on Mac |
