@@ -402,26 +402,40 @@ async def process_command(message: str) -> dict:
     executed = []
 
     for task in tasks:
-        aid = task.get("agent")
-        goal = task.get("goal")
+        aid = task.get("agent") or task.get("agent_id") or task.get("id")
+        goal = task.get("goal") or task.get("destination") or task.get("target") or task.get("zone")
 
-        if aid not in agents:
+        if not aid or aid not in agents:
             continue
 
+        # Fuzzy match zone name
+        matched_zone = None
+        if goal:
+            gl = goal.lower().strip()
+            for zname in zones:
+                if gl == zname or gl == zname.replace("_", " ") or zname in gl or gl in zname:
+                    matched_zone = zname
+                    break
+            if not matched_zone:
+                for alias, zname in ZONE_ALIASES.items():
+                    if alias in gl:
+                        matched_zone = zname
+                        break
+
         # Handle direct coordinates
-        if goal and goal.startswith("["):
+        if goal and goal.startswith("[") and not matched_zone:
             try:
                 coords = json.loads(goal)
                 gx, gy = int(coords[0]), int(coords[1])
                 goal_name = f"[{gx},{gy}]"
             except:
                 continue
-        elif goal in zones:
-            zone = zones[goal]
+        elif matched_zone:
+            zone = zones[matched_zone]
             gx, gy = zone["x"], zone["y"]
-            goal_name = goal
+            goal_name = matched_zone
             if zone.get("no_go"):
-                executed.append({"agent": aid, "goal": goal, "status": "rejected_no_go"})
+                executed.append({"agent": aid, "goal": matched_zone, "status": "rejected_no_go"})
                 continue
         else:
             continue
