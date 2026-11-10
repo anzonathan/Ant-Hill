@@ -31,33 +31,30 @@ async def root():
 
 # ─── WORLD STATE ────────────────────────────────────────────────────────────────
 
-GRID_SIZE = 25
+GRID_SIZE = 18
 
 agents = {}
 zones = {
-    "warehouse_a":  {"x": 5,  "y": 5,  "color": "#4caf50", "label": "Warehouse A"},
-    "warehouse_b":  {"x": 20, "y": 5,  "color": "#4caf50", "label": "Warehouse B"},
-    "warehouse_c":  {"x": 12, "y": 20, "color": "#4caf50", "label": "Warehouse C"},
-    "red_zone":     {"x": 10, "y": 10, "color": "#f44336", "no_go": True, "label": "Hazard Zone"},
-    "charging":     {"x": 0,  "y": 24, "color": "#2196f3", "label": "Charging Station"},
-    "depot":        {"x": 24, "y": 24, "color": "#ff9800", "label": "Depot"},
-    "loading_dock": {"x": 12, "y": 2,  "color": "#9c27b0", "label": "Loading Dock"},
-    "gate_north":   {"x": 12, "y": 0,  "color": "#00bcd4", "label": "Gate North"},
-    "gate_south":   {"x": 12, "y": 24, "color": "#00bcd4", "label": "Gate South"},
+    "warehouse_a":  {"x": 4,  "y": 4,  "color": "#4caf50", "label": "Warehouse A"},
+    "warehouse_b":  {"x": 14, "y": 4,  "color": "#4caf50", "label": "Warehouse B"},
+    "warehouse_c":  {"x": 9,  "y": 14, "color": "#4caf50", "label": "Warehouse C"},
+    "red_zone":     {"x": 7,  "y": 7,  "color": "#f44336", "no_go": True, "label": "Hazard Zone"},
+    "charging":     {"x": 0,  "y": 17, "color": "#2196f3", "label": "Charging Station"},
+    "depot":        {"x": 17, "y": 17, "color": "#ff9800", "label": "Depot"},
+    "loading_dock": {"x": 9,  "y": 1,  "color": "#9c27b0", "label": "Loading Dock"},
+    "gate_north":   {"x": 9,  "y": 0,  "color": "#00bcd4", "label": "Gate North"},
+    "gate_south":   {"x": 9,  "y": 17, "color": "#00bcd4", "label": "Gate South"},
 }
 
 obstacles = [
-    # Wall segments
-    *[{"x": 3, "y": i} for i in range(4, 14)],
-    *[{"x": 8, "y": i} for i in range(6, 16)],
-    *[{"x": 15, "y": i} for i in range(4, 14)],
-    *[{"x": 20, "y": i} for i in range(8, 18)],
-    # Pillars
-    {"x": 6, "y": 8}, {"x": 6, "y": 12},
-    {"x": 18, "y": 8}, {"x": 18, "y": 12},
-    # Crates
-    *[{"x": i, "y": 18} for i in range(2, 6)],
-    *[{"x": i, "y": 22} for i in range(18, 23)],
+    *[{"x": 2, "y": i} for i in range(3, 10)],
+    *[{"x": 6, "y": i} for i in range(4, 11)],
+    *[{"x": 11, "y": i} for i in range(3, 10)],
+    *[{"x": 14, "y": i} for i in range(6, 13)],
+    {"x": 4, "y": 6}, {"x": 4, "y": 9},
+    {"x": 13, "y": 6}, {"x": 13, "y": 9},
+    *[{"x": i, "y": 13} for i in range(1, 4)],
+    *[{"x": i, "y": 16} for i in range(13, 16)],
 ]
 
 connected_clients = []

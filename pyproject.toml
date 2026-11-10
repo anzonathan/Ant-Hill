@@ -1,0 +1,69 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "anthill"
+version = "0.1.0"
+description = "Hardware-agnostic robot swarm framework coordinated by an LLM orchestrator with VLA/WAM skill policies and sim-to-real backends."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Anthill Contributors" }
+]
+keywords = ["robotics", "swarm", "multi-agent", "mujoco", "llm", "vla", "simulation"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.24.0",
+    "matplotlib>=3.7.0",
+]
+
+[project.optional-dependencies]
+mujoco = [
+    "mujoco>=3.0.0",
+]
+llm = [
+    "openai>=1.0.0",
+    "httpx>=0.24.0",
+]
+dev = [
+    "pytest>=7.4.0",
+    "ruff>=0.4.0",
+    "mypy>=1.8.0",
+]
+
+[project.scripts]
+anthill = "anthill.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["anthill"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+include = ["anthill/**/*.py", "tests/**/*.py", "examples/**/*.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["anthill", "tests"]
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = false
