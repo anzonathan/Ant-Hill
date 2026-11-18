@@ -140,8 +140,15 @@ frontend (`web/` -> `anthill/web_dist/`) on `http://127.0.0.1:8000/`.
   `WebViewer.set_state()` publishes it, and `WS /api/ws` pushes every new frame to the browser.
 - `WebViewer.request_world(world)` (`--draw`) switches the UI to the map editor and blocks
   until the browser posts the map to `POST /api/world`. The server validates and clips it.
-- `POST /api/chat` forwards to the optional LLM chat handler (`--llm`).
-- The web app stays up after the run until Ctrl+C (`RunConfig.web_hold`, default `True`).
+- `POST /api/chat/stream` runs `anthill.chat.OperatorAgent`. The LLM's tool calls
+  (`move_robot`, `stop_robot`) are validated against their schema, then queued on
+  `SimHub`. The run loop (`anthill.run._LiveSim`) validates each call against the world,
+  applies it between steps, and returns the result. Reasoning, reply text, and tool
+  progress stream to the browser as server-sent events.
+- `anthill.llm_log.LLMCallLog` writes one JSONL record per LLM call and per tool call.
+  Summarize or sample a log with `anthill logs`.
+- The web app stays up after the run until Ctrl+C (`RunConfig.web_hold`, default `True`),
+  and the sim keeps stepping so chat commands still move robots.
   `--no-browser` skips auto-open.
 - `--realtime` (implied by `--web`) throttles the fast loop to wall-clock 50 Hz.
 

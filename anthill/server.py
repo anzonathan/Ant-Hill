@@ -7,6 +7,8 @@ The React frontend lives in `web/` and is built into `anthill/web_dist/`
     GET  /api/state       latest simulation (or map-editor) snapshot
     GET  /api/llm-status  whether LLM chat is configured and reachable
     POST /api/chat        {"message": str} -> {"response": str}
+    POST /api/chat/stream {"message": str, "history": [...]} -> text/event-stream of
+                          reasoning / content / tool events (see anthill.chat)
     POST /api/world       {"world": {...}} submits the map drawn in the editor
     WS   /api/ws          pushes every new snapshot as JSON
 
@@ -18,14 +20,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import queue
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -106,6 +110,21 @@ def parse_world_payload(data: Any) -> GridWorld:
     return world
 
 
+@dataclass
+class SimCommand:
+    """A chat tool call waiting to be applied by the simulation loop."""
+
+    name: str
+    args: dict[str, Any]
+    result: dict[str, Any] | None = None
+    done: threading.Event = field(default_factory=threading.Event)
+
+    def resolve(self, ok: bool, detail: str, **meta: Any) -> None:
+        """Finish the command; `meta` (e.g. task_id, agent_ids) is passed to the call log."""
+        self.result = {"ok": ok, "detail": detail, **meta}
+        self.done.set()
+
+
 class SimHub:
     """Thread-safe shared state between the simulation loop and the web server."""
 
@@ -124,6 +143,8 @@ class SimHub:
         self._edit_pending = False
         self._edited_world: GridWorld | None = None
         self._world_ready = threading.Event()
+        self._commands: queue.Queue[SimCommand] = queue.Queue()
+        self.accepting_commands = False
 
     # -- state ---------------------------------------------------------------
     def set_state(self, state: dict[str, Any]) -> None:
@@ -160,6 +181,36 @@ class SimHub:
         assert self._edited_world is not None
         return self._edited_world
 
+    # -- chat commands -------------------------------------------------------
+    def execute(self, name: str, args: dict[str, Any], timeout: float = 5.0) -> dict[str, Any]:
+        """Queue a tool call for the simulation loop and wait for its result."""
+        if not self.accepting_commands:
+            return {
+                "ok": False,
+                "detail": "The simulation is not running (still in the map editor or stopped).",
+            }
+        command = SimCommand(name=name, args=args)
+        self._commands.put(command)
+        if not command.done.wait(timeout):
+            return {"ok": False, "detail": "The simulation did not respond in time."}
+        assert command.result is not None
+        return command.result
+
+    def drain_commands(self) -> list[SimCommand]:
+        """Take every queued command (called from the simulation loop)."""
+        pending: list[SimCommand] = []
+        while True:
+            try:
+                pending.append(self._commands.get_nowait())
+            except queue.Empty:
+                return pending
+
+    def stop_accepting(self) -> None:
+        """Stop taking commands and fail any still queued."""
+        self.accepting_commands = False
+        for command in self.drain_commands():
+            command.resolve(False, "The simulation stopped.")
+
     def llm_status(self) -> dict[str, Any]:
         return {
             "enabled": self.chat_handler is not None,
@@ -171,6 +222,11 @@ class SimHub:
 
 class ChatRequest(BaseModel):
     message: str = ""
+    history: list[dict[str, str]] = []
+
+
+def _sse(event: dict[str, Any]) -> str:
+    return f"data: {json.dumps(event)}\n\n"
 
 
 class WorldRequest(BaseModel):
@@ -223,6 +279,53 @@ def create_app(hub: SimHub, web_dist: Path | None = None) -> FastAPI:
         payload = result if isinstance(result, dict) else {"response": str(result)}
         return JSONResponse(payload)
 
+    @app.post("/api/chat/stream")
+    def chat_stream(req: ChatRequest) -> Any:
+        message = req.message.strip()
+        if not message:
+            return JSONResponse({"response": "message must not be empty"}, status_code=400)
+        handler = hub.chat_handler
+        if handler is None:
+            return JSONResponse(
+                {
+                    "response": (
+                        "Chat is not configured. Restart with "
+                        "`anthill run --web --llm` to test an LLM."
+                    )
+                },
+                status_code=503,
+            )
+        _, snap = hub.snapshot()
+        snap = dict(snap)
+
+        def events() -> Iterator[str]:
+            stream = getattr(handler, "stream", None)
+            if stream is None:
+                # Plain callable handler: one content event with the whole reply.
+                try:
+                    reply = handler(message, snap)
+                    yield _sse({"type": "content", "delta": str(reply)})
+                    hub.llm_connected, hub.llm_error = True, None
+                except Exception as exc:  # noqa: BLE001 - surface provider errors to UI
+                    hub.llm_connected, hub.llm_error = False, str(exc)
+                    yield _sse({"type": "error", "message": f"LLM error: {exc}"})
+                yield _sse({"type": "done"})
+                return
+            failed = False
+            for event in stream(message, snap, history=req.history, execute=hub.execute):
+                if event.get("type") == "error":
+                    failed = True
+                    hub.llm_connected, hub.llm_error = False, str(event.get("message"))
+                yield _sse(event)
+            if not failed:
+                hub.llm_connected, hub.llm_error = True, None
+
+        return StreamingResponse(
+            events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
     @app.post("/api/world")
     def submit_world(req: WorldRequest) -> JSONResponse:
         if not hub.edit_pending:
@@ -274,6 +377,7 @@ def create_app(hub: SimHub, web_dist: Path | None = None) -> FastAPI:
 
 __all__ = [
     "ChatHandler",
+    "SimCommand",
     "SimHub",
     "WEB_DIST",
     "build_edit_state",

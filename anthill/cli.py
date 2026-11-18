@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 from collections.abc import Sequence
+from pathlib import Path
 
 from anthill.eval.benchmarks import run_benchmarks
+from anthill.llm_log import read_log, render_review_markdown, sample_reasoning, summarize
 from anthill.run import RunConfig, run_swarm
 from anthill.worlds.builder import load_world, make_empty_world
 
@@ -80,6 +83,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable LLM chat in the web viewer (requires --web).",
     )
 
+    run_parser.add_argument(
+        "--llm-log",
+        default=None,
+        metavar="PATH",
+        help=(
+            "JSONL file for the LLM call log (default with --llm: "
+            "logs/llm/<timestamp>_<run_id>.jsonl)."
+        ),
+    )
+    run_parser.add_argument(
+        "--run-id",
+        default=None,
+        help="Run ID written to every log record (default: random).",
+    )
+
+    logs_parser = subparsers.add_parser("logs", help="Inspect LLM call logs (JSONL).")
+    logs_sub = logs_parser.add_subparsers(dest="logs_command", required=True)
+    summary_parser = logs_sub.add_parser(
+        "summary", help="Token use, latency, tool-call validity, and re-prompts."
+    )
+    summary_parser.add_argument("paths", nargs="+", help="One or more .jsonl log files.")
+    summary_parser.add_argument("--json", action="store_true", help="Print JSON.")
+    sample_parser = logs_sub.add_parser(
+        "sample", help="Sample calls with reasoning into a Markdown sheet for manual review."
+    )
+    sample_parser.add_argument("paths", nargs="+", help="One or more .jsonl log files.")
+    sample_parser.add_argument("-n", type=int, default=50, help="Number of calls (default 50).")
+    sample_parser.add_argument("--seed", type=int, default=0, help="Sampling seed.")
+    sample_parser.add_argument("--out", default=None, help="Write Markdown here (default: stdout).")
+
     bench_parser = subparsers.add_parser("bench", help="Run planner x Queen benchmarks.")
     bench_parser.add_argument("--csv", default=None, help="Optional path to write CSV results.")
     bench_parser.add_argument("--seed", type=int, default=42)
@@ -110,6 +143,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         realtime=args.realtime or args.web or args.draw,
         llm=args.llm,
         draw=args.draw,
+        llm_log=args.llm_log,
+        run_id=args.run_id,
     )
     summary = run_swarm(cfg, world=world)
     print(
@@ -118,6 +153,55 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
     if summary.get("viewer_url"):
         print(f"viewer={summary['viewer_url']}")
+    return 0
+
+
+def _load_records(paths: Sequence[str]) -> list[dict]:
+    records: list[dict] = []
+    for path in paths:
+        records.extend(read_log(path))
+    return records
+
+
+def _cmd_logs(args: argparse.Namespace) -> int:
+    records = _load_records(args.paths)
+    if args.logs_command == "summary":
+        stats = summarize(records)
+        if args.json:
+            print(json.dumps(stats, indent=2))
+            return 0
+        lat = stats["latency_s"]
+        print(f"runs:            {', '.join(stats['runs']) or '-'}")
+        print(f"models:          {', '.join(stats['models']) or '-'}")
+        print(f"llm calls:       {stats['llm_calls']} in {stats['chat_turns']} chat turns")
+        print(f"with reasoning:  {stats['calls_with_reasoning']}")
+        print(
+            f"tokens:          {stats['tokens_total']} "
+            f"(in {stats['tokens_in']}, out {stats['tokens_out']}; "
+            f"{stats['calls_with_estimated_tokens']} calls estimated)"
+        )
+        print(
+            f"latency (s):     mean {lat['mean']:.2f}  p50 {lat['p50']:.2f}  "
+            f"p95 {lat['p95']:.2f}  max {lat['max']:.2f}"
+        )
+        print(
+            f"tool calls:      {stats['tool_calls']} "
+            f"(ok {stats['tool_successes']}, bad JSON {stats['tool_parse_failures']}, "
+            f"schema {stats['tool_schema_failures']}, "
+            f"rejected by sim {stats['tool_execution_failures']})"
+        )
+        print(f"re-prompts:      {stats['reprompts']}")
+        print(f"errors:          {stats['errors']}")
+        if stats["queen_plans"]:
+            print(f"queen plans:     {stats['queen_plans']} ({stats['queen_fallbacks']} fallbacks)")
+        return 0
+    sample = sample_reasoning(records, n=args.n, seed=args.seed)
+    text = render_review_markdown(sample, records)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"wrote {len(sample)} calls to {args.out}")
+    else:
+        print(text)
     return 0
 
 
@@ -141,6 +225,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_run(args)
     if args.command == "bench":
         return _cmd_bench(args)
+    if args.command == "logs":
+        return _cmd_logs(args)
     return 0
 
 

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Protocol
 
 from anthill.core.colony import ColonySnapshot
 from anthill.core.task import Assignment, Task
+from anthill.llm_log import LLMCallLog, estimate_tokens, messages_text, new_call_id
 from anthill.queen.mock import MockQueen
 from anthill.queen.tools import get_queen_tool_schemas, tool_calls_to_assignments
 
@@ -33,11 +35,16 @@ class OpenAICompatibleClient:
         api_key: str | None = None,
         temperature: float = 0.0,
         client: Any = None,
+        seed: int | None = None,
+        log: LLMCallLog | None = None,
     ) -> None:
         self.model = model
         self.base_url = base_url
         self.api_key = api_key
         self.temperature = temperature
+        self.seed = seed
+        self.log = log
+        self.last_call_id: str | None = None
         self._client = client
 
     def _get_client(self) -> Any:
@@ -75,14 +82,79 @@ class OpenAICompatibleClient:
     ) -> list[dict[str, Any]]:
         """Call the provider and normalize tool calls to Anthill's dict format."""
         client = self._get_client()
-        response = client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            tools=tools,
-            tool_choice="auto",
-            temperature=self.temperature,
-        )
-        message = response.choices[0].message
+        call_id = new_call_id()
+        self.last_call_id = call_id
+        params: dict[str, Any] = {"temperature": self.temperature, "tool_choice": "auto"}
+        if self.seed is not None:
+            params["seed"] = self.seed
+        t0 = time.perf_counter()
+        message: Any = None
+        error: str | None = None
+        usage: Any = None
+        try:
+            response = client.chat.completions.create(
+                model=self.model, messages=messages, tools=tools, **params
+            )
+            usage = getattr(response, "usage", None)
+            message = response.choices[0].message
+        except Exception as exc:
+            error = str(exc)
+            raise
+        finally:
+            if self.log is not None:
+                content = getattr(message, "content", None) or ""
+                extra = getattr(message, "model_extra", None) or {}
+                reasoning = (
+                    getattr(message, "reasoning", None)
+                    or getattr(message, "reasoning_content", None)
+                    or extra.get("reasoning")
+                    or extra.get("reasoning_content")
+                    or ""
+                )
+                raw_calls = [
+                    {
+                        "id": getattr(c, "id", None),
+                        "name": c.function.name,
+                        "arguments": c.function.arguments,
+                    }
+                    for c in (getattr(message, "tool_calls", None) or [])
+                ]
+                if usage is not None and getattr(usage, "prompt_tokens", None) is not None:
+                    usage_rec = {
+                        "tokens_in": int(usage.prompt_tokens or 0),
+                        "tokens_out": int(getattr(usage, "completion_tokens", 0) or 0),
+                        "source": "provider",
+                    }
+                else:
+                    out_text = content + str(reasoning) + json.dumps(raw_calls)
+                    usage_rec = {
+                        "tokens_in": estimate_tokens(messages_text(messages)),
+                        "tokens_out": estimate_tokens(out_text),
+                        "source": "estimate",
+                    }
+                self.log.write(
+                    "llm_call",
+                    call_id=call_id,
+                    turn_id=None,
+                    source="queen",
+                    round=1,
+                    model=self.model,
+                    params={
+                        **params,
+                        "stream": False,
+                        "tools": [t.get("function", {}).get("name") for t in tools],
+                    },
+                    messages=messages,
+                    response={"content": content, "reasoning": reasoning, "tool_calls": raw_calls},
+                    usage=usage_rec,
+                    latency_s=time.perf_counter() - t0,
+                    ttft_s=None,
+                    reprompt=False,
+                    tools_disabled_retry=False,
+                    agent_ids=[],
+                    error=error,
+                )
+
         tool_calls = getattr(message, "tool_calls", None) or []
         calls: list[dict[str, Any]] = []
         for call in tool_calls:
@@ -159,9 +231,17 @@ class LLMQueen:
         self,
         client: LLMClient,
         fallback: MockQueen | None = None,
+        log: LLMCallLog | None = None,
     ) -> None:
         self.client = client
         self.fallback = fallback or MockQueen(strategy="nearest_free")
+        self.log = log if log is not None else getattr(client, "log", None)
+
+    def _log_plan(self, **fields: Any) -> None:
+        if self.log is not None:
+            self.log.write(
+                "queen_plan", call_id=getattr(self.client, "last_call_id", None), **fields
+            )
 
     def plan(
         self,
@@ -175,10 +255,24 @@ class LLMQueen:
                 messages,
                 get_queen_tool_schemas(),
             )
-        except Exception:  # noqa: BLE001 - provider errors fall back to heuristics
+        except Exception as exc:  # noqa: BLE001 - provider errors fall back to heuristics
+            self._log_plan(
+                tool_calls=[],
+                valid_assignments=0,
+                validation_errors=[],
+                fallback=True,
+                error=str(exc),
+            )
             return self.fallback.plan(colony_snapshot, tasks)
 
         if not isinstance(tool_calls, list) or not tool_calls:
+            self._log_plan(
+                tool_calls=tool_calls if isinstance(tool_calls, list) else [],
+                valid_assignments=0,
+                validation_errors=["no tool calls"],
+                fallback=True,
+                error=None,
+            )
             return self.fallback.plan(colony_snapshot, tasks)
 
         assignments, errors = tool_calls_to_assignments(
@@ -186,7 +280,15 @@ class LLMQueen:
             colony_snapshot,
             tasks,
         )
-        if errors or not assignments:
+        fallback = bool(errors) or not assignments
+        self._log_plan(
+            tool_calls=tool_calls,
+            valid_assignments=len(assignments),
+            validation_errors=[str(e) for e in errors],
+            fallback=fallback,
+            error=None,
+        )
+        if fallback:
             return self.fallback.plan(colony_snapshot, tasks)
         return assignments
 

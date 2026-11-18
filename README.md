@@ -12,8 +12,8 @@ uv sync --dev
 uv sync --dev --extra mujoco
 
 # LLM chat (`--web --llm`) and LLMQueen need no extra: `openai` is a core dependency.
-# Point them at Ollama (default, http://localhost:11434) or set LLM_PROVIDER / LLM_MODEL /
-# LLM_BASE_URL / LLM_API_KEY for another OpenAI-compatible endpoint.
+# Default: Ollama at http://localhost:11434 with ibm/granite4:3b (ollama pull ibm/granite4:3b).
+# Override with LLM_PROVIDER / LLM_MODEL / LLM_BASE_URL / LLM_API_KEY.
 
 # Run lint, typecheck, and tests
 uv run ruff check .
@@ -42,7 +42,7 @@ pnpm -C web dev                                # terminal 2, open the printed UR
 ```
 
 API: `GET /api/state`, `WS /api/ws` (live state push), `POST /api/world` (map editor),
-`POST /api/chat`, `GET /api/llm-status`, `GET /api/health`. Interactive docs are at `/api/docs`.
+`POST /api/chat/stream` (streamed operator chat), `POST /api/chat`, `GET /api/llm-status`, `GET /api/health`. Interactive docs are at `/api/docs`.
 Frontend conventions (template-first, no raw `<div>`, tokens over hex) are in
 `web/AGENTS.md`. Check them with `pnpm -C web doctor`.
 
@@ -99,6 +99,57 @@ Map editor (`--draw`, implies `--web`): pick **Wall** (drag a rectangle), **Obst
 **Save map** downloads JSON you can reuse with `--obstacle-file`, and the **Load map**
 file picker opens one. **Start run** sends the map to the simulator and begins the run.
 `--random-obstacles` and `--obstacle-file` seed the editor with a starting map.
+
+## LLM Operator Chat
+
+`uv run anthill run --web --llm` adds a chat panel that controls the robots. A message
+becomes robot actions in four steps:
+
+1. The browser posts it to `POST /api/chat/stream` along with recent chat history.
+2. The server sends it to the LLM together with a JSON snapshot of the live sim
+   (world size, obstacles, robot poses, goals) and two tools: `move_robot(robot, x, y)`
+   and `stop_robot(robot | "all")`.
+3. Each tool call is checked against the tool schema. Valid calls are queued for the
+   simulation loop, which checks them against the real world: the robot exists, the
+   target is in bounds and clear of obstacles, and an A* path exists. If so, it re-plans
+   that robot's navigation skill.
+4. The result (success, or why it failed) goes back to the model, which confirms or
+   retries. Failures trigger a re-prompt.
+
+The panel streams the model's reasoning (collapsible "Thinking…" block), each robot action,
+and the reply as they happen. The model must support tool calling: `gemma3:1b`
+does not, and the chat says so. `ibm/granite4:3b`, `granite4:micro`, and `gemma4`
+work (gemma4 also streams its reasoning). After the initial run finishes, the sim keeps
+running so chat commands still move robots until you press Ctrl+C.
+
+### LLM call log
+
+Every LLM call is logged as JSONL at the client boundary, by `anthill/llm_log.py`.
+The default path is `logs/llm/<timestamp>_<run_id>.jsonl`; override it with
+`--llm-log PATH`, and set the run ID with `--run-id`. Each `llm_call` record has:
+
+- run, turn, and call IDs, plus the robots (agent IDs) its tool calls name
+- model, temperature, and seed
+- the full prompt (messages) and the full response, including reasoning
+- the parsed tool calls
+- input/output tokens, from the provider (Ollama and OpenAI report them) or estimated
+  when the provider gives none
+- latency and time to first token
+- whether the call was a re-prompt
+
+Each tool call gets a `tool_result` record: JSON parse result, schema validation result,
+whether it ran, its outcome, and the task ID it created. `LLMQueen` logs its calls too,
+plus a `queen_plan` record with validation errors and whether it fell back to `MockQueen`.
+
+```bash
+uv run anthill logs summary logs/llm/*.jsonl          # tokens, latency, tool validity, re-prompts
+uv run anthill logs summary --json logs/llm/*.jsonl   # same, as JSON
+uv run anthill logs sample logs/llm/*.jsonl -n 50 --out review.md   # manual review sheet
+```
+
+`sample` picks calls that include reasoning, using a fixed seed (`--seed`) so the sample
+is reproducible. It writes each prompt, its reasoning, the response, and the tool-call
+outcomes to Markdown, with blank review fields.
 
 ## Colony API
 

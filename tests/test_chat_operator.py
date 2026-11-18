@@ -1,0 +1,239 @@
+"""Chat operator tests: streaming reasoning, tool calls, and chat-driven robot commands."""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from anthill.backends.sim2d import Sim2DBackend
+from anthill.chat import OperatorAgent, ThinkTagSplitter, make_llm_chat_handler
+from anthill.core.ant import Ant
+from anthill.core.types import AntState, Pose
+from anthill.embodiments import make_point_robot
+from anthill.run import _LiveSim
+from anthill.server import SimHub, create_app
+from anthill.worlds.builder import make_empty_world
+from anthill.worlds.grid import RectObstacle
+
+
+def _events(text: str) -> list[dict[str, Any]]:
+    return [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: ")]
+
+
+def test_think_tags_split_across_chunks() -> None:
+    splitter = ThinkTagSplitter()
+    out: list[tuple[str, str]] = []
+    for chunk in ["<thi", "nk>plan a", "route</th", "ink>Moving ", "ant_0."]:
+        out += splitter.feed(chunk)
+    out += splitter.flush()
+    reasoning = "".join(t for k, t in out if k == "reasoning")
+    content = "".join(t for k, t in out if k == "content")
+    assert reasoning == "plan aroute"
+    assert content == "Moving ant_0."
+
+
+class _FakeCompletions:
+    """Round 1: reasoning + a move_robot tool call. Round 2: a text answer."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> list[dict[str, Any]]:
+        self.calls.append(kwargs)
+        if len(self.calls) == 1:
+            return [
+                {"choices": [{"delta": {"reasoning": "ant_0 is closest. "}}]},
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "c1",
+                                        "function": {"name": "move_robot", "arguments": '{"robot"'},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "function": {"arguments": ': "ant_0", "x": 2, "y": 3}'},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            ]
+        return [{"choices": [{"delta": {"content": "Sent ant_0 to (2, 3)."}}]}]
+
+
+class _FakeClient:
+    def __init__(self) -> None:
+        self.chat = type("Chat", (), {"completions": _FakeCompletions()})()
+
+
+def test_operator_streams_reasoning_runs_tools_and_reports_back() -> None:
+    client = _FakeClient()
+    agent = OperatorAgent(client=client, model="fake")
+    executed: list[tuple[str, dict]] = []
+
+    def execute(name: str, args: dict) -> dict:
+        executed.append((name, args))
+        return {"ok": True, "detail": "ant_0 heading to (2.00, 3.00)"}
+
+    events = list(agent.stream("send ant_0 to 2,3", {"robots": []}, execute=execute))
+    kinds = [e["type"] for e in events]
+    assert kinds[0] == "reasoning"
+    assert executed == [("move_robot", {"robot": "ant_0", "x": 2, "y": 3})]
+    tool_events = [e for e in events if e["type"] == "tool"]
+    assert [e["status"] for e in tool_events] == ["running", "complete"]
+    assert "".join(e["delta"] for e in events if e["type"] == "content") == "Sent ant_0 to (2, 3)."
+    assert kinds[-1] == "done"
+    # The tool result was sent back to the model in round 2.
+    second = client.chat.completions.calls[1]["messages"]
+    assert second[-1]["role"] == "tool" and second[-1]["tool_call_id"] == "c1"
+
+
+def _live_sim() -> _LiveSim:
+    world = make_empty_world(8.0, 6.0)
+    world.rects.append(RectObstacle(x_min=4.0, y_min=0.0, x_max=4.5, y_max=4.0, name="wall"))
+    backend = Sim2DBackend()
+    backend.reset(world, seed=0)
+    emb = make_point_robot()
+    ants = []
+    for i, (x, y) in enumerate([(1.0, 1.0), (1.0, 5.0)]):
+        pose = Pose(x, y, 0.0)
+        backend.spawn(emb, f"ant_{i}", pose)
+        ants.append(
+            Ant(name=f"ant_{i}", embodiment=emb, state=AntState(name=f"ant_{i}", pose=pose))
+        )
+    return _LiveSim(world, backend, ants, emb.footprint_radius, 0.15, {})
+
+
+def test_live_sim_validates_and_applies_commands() -> None:
+    sim = _live_sim()
+    detail = sim.apply("move_robot", {"robot": "ant_0", "x": 7.0, "y": 1.0})
+    assert "ant_0 heading to (7.00, 1.00)" in detail
+    assert sim.ants["ant_0"].current_task_id == "cmd_1"
+    assert sim.paths["ant_0"][-1] == (7.0, 1.0)
+
+    with pytest.raises(ValueError, match="outside"):
+        sim.apply("move_robot", {"robot": "ant_0", "x": 20, "y": 1})
+    with pytest.raises(ValueError, match="obstacle"):
+        sim.apply("move_robot", {"robot": "ant_0", "x": 4.25, "y": 2.0})
+    with pytest.raises(ValueError, match="unknown robot"):
+        sim.apply("move_robot", {"robot": "ant_9", "x": 1, "y": 1})
+
+    for _ in range(2000):
+        sim.tick(None, None, realtime=False)
+        if sim.tasks[-1].status.value != "in_progress":
+            break
+    assert sim.tasks[-1].status.value == "completed"
+    pose = sim.ants["ant_0"].state.pose
+    assert abs(pose.x - 7.0) < 0.3 and abs(pose.y - 1.0) < 0.3
+
+    assert sim.apply("stop_robot", {"robot": "all"}) == "stopped ant_0, ant_1"
+
+
+class _FakeOpenAIStream(BaseHTTPRequestHandler):
+    """OpenAI-compatible server that streams a tool call, then a confirmation."""
+
+    def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        has_result = body["messages"][-1]["role"] == "tool"
+        if has_result:
+            deltas: list[dict[str, Any]] = [{"content": "<think>done</think>ant_1 is moving."}]
+        else:
+            deltas = [
+                {"reasoning": "Free space at (6, 5). "},
+                {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "move_robot",
+                                "arguments": json.dumps({"robot": "ant_1", "x": 6, "y": 5}),
+                            },
+                        }
+                    ]
+                },
+            ]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for delta in deltas:
+            chunk = {
+                "id": "x",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": body["model"],
+                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+            }
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
+    def log_message(self, format: str, *args: object) -> None:
+        del format, args
+
+
+def test_chat_stream_end_to_end_moves_a_robot() -> None:
+    fake = ThreadingHTTPServer(("127.0.0.1", 0), _FakeOpenAIStream)
+    threading.Thread(target=fake.serve_forever, daemon=True).start()
+    sim = _live_sim()
+    hub = SimHub(
+        chat_handler=make_llm_chat_handler(
+            model="fake", base_url=f"http://127.0.0.1:{fake.server_port}/v1", api_key="k"
+        ),
+        llm_model="fake",
+    )
+    hub.set_state(sim.view_state())
+    hub.accepting_commands = True
+    stop = threading.Event()
+
+    def sim_loop() -> None:
+        while not stop.is_set():
+            sim.tick(hub, None, realtime=True)
+
+    loop = threading.Thread(target=sim_loop, daemon=True)
+    loop.start()
+    try:
+        resp = TestClient(create_app(hub)).post(
+            "/api/chat/stream", json={"message": "move ant_1 to the top right", "history": []}
+        )
+        events = _events(resp.text)
+    finally:
+        stop.set()
+        loop.join(timeout=2)
+        fake.shutdown()
+
+    assert resp.status_code == 200
+    assert events[0] == {"type": "reasoning", "delta": "Free space at (6, 5). "}
+    tool_final = [e for e in events if e["type"] == "tool"][-1]
+    assert tool_final["status"] == "complete", tool_final
+    assert "ant_1 heading to (6.00, 5.00)" in tool_final["detail"]
+    assert "".join(e["delta"] for e in events if e["type"] == "reasoning").endswith("done")
+    assert "".join(e["delta"] for e in events if e["type"] == "content") == "ant_1 is moving."
+    assert events[-1]["type"] == "done"
+    assert sim.ants["ant_1"].current_task_id == "cmd_1"
+
+
+def test_commands_rejected_when_sim_not_running() -> None:
+    hub = SimHub()
+    result = hub.execute("move_robot", {"robot": "ant_0", "x": 1, "y": 1})
+    assert result["ok"] is False and "not running" in result["detail"]

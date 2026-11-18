@@ -13,3 +13,6 @@ compile_commands.json
 
 # Built React web app (npm --prefix web run build)
 anthill/web_dist/
+
+# LLM call logs (anthill run --llm)
+logs/

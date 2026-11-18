@@ -22,9 +22,67 @@ async function postJson(path: string, body: unknown): Promise<ApiReply> {
   return data;
 }
 
-export async function sendChat(message: string): Promise<string> {
-  const data = await postJson('/api/chat', {message});
-  return data.response ?? JSON.stringify(data);
+/** One event from `POST /api/chat/stream` (see anthill/chat.py). */
+export type ChatEvent =
+  | {type: 'reasoning'; delta: string}
+  | {type: 'content'; delta: string}
+  | {
+      type: 'tool';
+      id: string;
+      name: string;
+      args: Record<string, unknown>;
+      status: 'running' | 'complete' | 'error';
+      detail: string;
+    }
+  | {type: 'notice'; message: string}
+  | {type: 'error'; message: string}
+  | {type: 'done'};
+
+export type ChatTurn = {role: 'user' | 'assistant'; content: string};
+
+/**
+ * Streams a chat reply. Calls `onEvent` for every reasoning/content/tool event as it
+ * arrives. Resolves when the stream ends; rejects on network errors or abort.
+ */
+export async function streamChat(
+  message: string,
+  history: ChatTurn[],
+  onEvent: (event: ChatEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await fetch('/api/chat/stream', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({message, history}),
+    signal,
+  });
+  if (!res.ok || !res.body) {
+    let detail = `${res.status} ${res.statusText}`;
+    try {
+      detail = ((await res.json()) as ApiReply).response ?? detail;
+    } catch {
+      // non-JSON error page
+    }
+    onEvent({type: 'error', message: detail});
+    onEvent({type: 'done'});
+    return;
+  }
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  for (;;) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    buffer += value;
+    let sep = buffer.indexOf('\n\n');
+    while (sep >= 0) {
+      const block = buffer.slice(0, sep);
+      buffer = buffer.slice(sep + 2);
+      for (const line of block.split('\n')) {
+        if (line.startsWith('data: ')) onEvent(JSON.parse(line.slice(6)) as ChatEvent);
+      }
+      sep = buffer.indexOf('\n\n');
+    }
+  }
 }
 
 export async function submitWorld(world: WorldMap): Promise<void> {
