@@ -38,7 +38,7 @@ GOALS = [
 def main() -> None:
     world = make_warehouse_world()
     embodiment = make_kiwi_robot()
-    backend = Sim2DBackend(headless=True, collision_mode="slide")
+    backend = Sim2DBackend(collision_mode="slide")
     backend.reset(world, seed=7)
 
     colony = Colony(

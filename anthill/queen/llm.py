@@ -45,10 +45,10 @@ class OpenAICompatibleClient:
             return self._client
         try:
             from openai import OpenAI
-        except ImportError as exc:  # pragma: no cover - depends on optional extra
+        except ImportError as exc:  # pragma: no cover - broken environment
             raise ImportError(
-                "LLMQueen adapter requires the 'openai' package. "
-                "Install it with: uv sync --extra llm"
+                "LLM support requires the 'openai' package (a core Anthill dependency). "
+                "Reinstall with: uv sync"
             ) from exc
         kwargs: dict[str, Any] = {}
         if self.base_url is not None:

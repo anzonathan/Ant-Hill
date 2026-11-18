@@ -17,7 +17,7 @@ if __name__ == "__main__":
     )
     print("single-robot:", summary)
 
-    # Multi-robot demo with randomly generated obstacles, saving a GIF.
+    # Multi-robot demo with randomly generated obstacles, watched in the browser.
     summary = run_swarm(
         RunConfig(
             agents=6,
@@ -25,7 +25,8 @@ if __name__ == "__main__":
             height=10.0,
             random_obstacles=10,
             seed=1,
-            gif="/tmp/anthill_navigation_demo.gif",
+            web=True,
+            realtime=True,
         )
     )
     print("multi-robot:", summary)

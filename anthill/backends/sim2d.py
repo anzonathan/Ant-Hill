@@ -3,20 +3,12 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
-import matplotlib
-import matplotlib.patches as mpatches
-import matplotlib.pyplot as plt
 import numpy as np
-from PIL import Image
 
 from anthill.core.embodiment import Embodiment
-from anthill.core.task import Task, TaskStatus
-from anthill.core.trails import Trails
 from anthill.core.types import AntState, BodyCommand, Collision, Observation, Pose
-from anthill.core.types import Path as PlanPath
 from anthill.worlds.grid import GridWorld
 
 CollisionMode = Literal["stop", "slide", "none"]
@@ -31,7 +23,7 @@ class Sim2DBackend:
     - Circle-circle, circle-rectangle, wall, and robot-robot collision detection with
       configurable `'stop'`, `'slide'`, or `'none'` response.
     - Vectorized analytic N-ray LiDAR range sensor against walls, circles, rectangles, and robots.
-    - Matplotlib renderer supporting interactive display, headless RGB frames, and GIF export.
+    - Visualization lives in the browser (`anthill.viewer.WebViewer`); no GUI dependencies.
     """
 
     def __init__(
@@ -39,8 +31,6 @@ class Sim2DBackend:
         num_rays: int = 16,
         max_range: float = 6.0,
         collision_mode: CollisionMode = "stop",
-        headless: bool = True,
-        record_frames: bool = False,
     ) -> None:
         if num_rays <= 0 or max_range <= 0.0:
             raise ValueError("num_rays and max_range must be positive.")
@@ -50,8 +40,6 @@ class Sim2DBackend:
         self.num_rays = int(num_rays)
         self.max_range = float(max_range)
         self.collision_mode: CollisionMode = collision_mode
-        self.headless = bool(headless)
-        self.record_frames = bool(record_frames)
 
         self._ray_angles = np.linspace(0.0, 2.0 * math.pi, self.num_rays, endpoint=False)
         self.world: GridWorld = GridWorld()
@@ -81,13 +69,6 @@ class Sim2DBackend:
 
         self._last_collisions: list[Collision] = []
 
-        # Renderer state and optional visual overlays
-        self._fig: Any = None
-        self._ax: Any = None
-        self._overlay_trails: Trails | None = None
-        self._overlay_paths: dict[str, PlanPath] = {}
-        self._overlay_tasks: list[Task] = []
-        self.recorded_frames: list[np.ndarray] = []
 
     def reset(self, world: GridWorld | None = None, seed: int | None = None) -> None:
         """Reset 2D simulation world, clear spawned robots, and re-seed RNG."""
@@ -109,7 +90,6 @@ class Sim2DBackend:
         self._joint_velocities.clear()
         self._carrying.clear()
         self._last_collisions.clear()
-        self.recorded_frames.clear()
 
         if self.world.circles:
             self._circle_xyr = np.array(
@@ -166,20 +146,6 @@ class Sim2DBackend:
         self._joint_positions.append(j_pos)
         self._joint_velocities.append(j_vel)
         self._carrying.append(None)
-
-    def set_overlay(
-        self,
-        trails: Trails | None = None,
-        paths: dict[str, PlanPath] | None = None,
-        tasks: list[Task] | None = None,
-    ) -> None:
-        """Configure optional overlays (pheromones, planned paths, tasks) for `render()`."""
-        if trails is not None:
-            self._overlay_trails = trails
-        if paths is not None:
-            self._overlay_paths = paths
-        if tasks is not None:
-            self._overlay_tasks = tasks
 
     def step(self, commands: dict[str, BodyCommand], dt: float) -> None:
         """Advance all spawned robots by `dt` seconds with vectorized kinematics and collisions."""
@@ -510,144 +476,8 @@ class Sim2DBackend:
         """Return all robot-obstacle and robot-robot collisions from the latest step."""
         return list(self._last_collisions)
 
-    def render_frame(self) -> np.ndarray:
-        """Render the current 2D scene to an RGB `(H, W, 3)` uint8 numpy array."""
-        if self.headless:
-            matplotlib.use("Agg", force=False)
-
-        if self._fig is None or self._ax is None:
-            self._fig, self._ax = plt.subplots(figsize=(7.5, 6.0), dpi=100)
-
-        ax = self._ax
-        ax.clear()
-        ax.set_xlim(0.0, self.world.width)
-        ax.set_ylim(0.0, self.world.height)
-        ax.set_aspect("equal")
-        ax.set_xlabel("x (m)")
-        ax.set_ylabel("y (m)")
-        ax.set_title("Anthill sim2d")
-
-        # 1. Pheromone heatmap overlay
-        if self._overlay_trails is not None and np.any(self._overlay_trails.pheromones > 0.0):
-            ax.imshow(
-                self._overlay_trails.pheromones,
-                origin="lower",
-                extent=(0.0, self.world.width, 0.0, self.world.height),
-                cmap="YlOrBr",
-                alpha=0.45,
-                 zorder=1,
-            )
-
-        # 2. Obstacles
-        for r in self.world.rects:
-            rect_patch = mpatches.Rectangle(
-                (r.x_min, r.y_min),
-                r.x_max - r.x_min,
-                r.y_max - r.y_min,
-                facecolor="#3A4048",
-                edgecolor="#1A1D20",
-                linewidth=1.2,
-                zorder=2,
-            )
-            ax.add_patch(rect_patch)
-
-        for c in self.world.circles:
-            circ_patch = mpatches.Circle(
-                (c.x, c.y),
-                c.radius,
-                facecolor="#4A525D",
-                edgecolor="#1A1D20",
-                linewidth=1.2,
-                zorder=2,
-            )
-            ax.add_patch(circ_patch)
-
-        # 3. Tasks and WorldObjects
-        for task in self._overlay_tasks:
-            color = (
-                "#2ECC71"
-                if task.status == TaskStatus.COMPLETED
-                else ("#F39C12" if task.status == TaskStatus.IN_PROGRESS else "#E74C3C")
-            )
-            ax.plot(task.goal[0], task.goal[1], marker="x", markersize=8, color=color, zorder=3)
-
-        for obj in self.world.objects:
-            if obj.carried_by is None:
-                obj_patch = mpatches.Circle(
-                    (obj.x, obj.y),
-                    obj.radius,
-                    facecolor="#FF8C00",
-                    edgecolor="#1A1D20",
-                    zorder=3,
-                )
-                ax.add_patch(obj_patch)
-
-        # 4. Planned paths
-        for path in self._overlay_paths.values():
-            if len(path) >= 2:
-                px = [pt[0] for pt in path]
-                py = [pt[1] for pt in path]
-                ax.plot(px, py, linestyle="--", linewidth=1.2, color="#00A8E8", alpha=0.8, zorder=3)
-
-        # 5. Robots with heading vectors
-        for idx, name in enumerate(self._names):
-            rx, ry, rtheta = self._poses[idx]
-            rad = self._radii[idx]
-            bot_patch = mpatches.Circle(
-                (rx, ry),
-                rad,
-                facecolor="#00B4D8" if self._holonomic_mask[idx] else "#9B5DE5",
-                edgecolor="#03045E",
-                linewidth=1.5,
-                zorder=4,
-            )
-            ax.add_patch(bot_patch)
-            hx = rx + rad * 1.25 * math.cos(rtheta)
-            hy = ry + rad * 1.25 * math.sin(rtheta)
-            ax.plot([rx, hx], [ry, hy], color="#03045E", linewidth=1.8, zorder=5)
-            ax.text(rx, ry + rad + 0.08, name, fontsize=7, ha="center", va="bottom", zorder=6)
-
-        self._fig.canvas.draw()
-        buf = np.asarray(self._fig.canvas.buffer_rgba(), dtype=np.uint8)
-        rgb = buf[:, :, :3].copy()
-        if self.record_frames:
-            self.recorded_frames.append(rgb)
-        return rgb
-
     def render(self) -> None:
-        """Render the current scene and display window if not headless."""
-        self.render_frame()
-        if not self.headless:
-            plt.pause(0.001)
-
-    def save_frame(self, path: str | Path) -> Path:
-        """Render and save the current scene to an image file (PNG/JPG)."""
-        out = Path(path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        rgb = self.render_frame()
-        Image.fromarray(rgb).save(out)
-        return out
-
-    def save_gif(self, path: str | Path, fps: int = 20) -> Path:
-        """Save recorded frames (`record_frames=True`) as an animated GIF."""
-        if not self.recorded_frames:
-            self.render_frame()
-        out = Path(path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        pil_frames = [Image.fromarray(f) for f in self.recorded_frames]
-        duration_ms = max(10, int(1000 / max(1, fps)))
-        pil_frames[0].save(
-            out,
-            save_all=True,
-            append_images=pil_frames[1:],
-            duration=duration_ms,
-            loop=0,
-        )
-        return out
+        """No-op: sim2d is visualized in the browser via `anthill.viewer.WebViewer`."""
 
     def close(self) -> None:
-        """Close the Matplotlib figure if open."""
-        if self._fig is not None:
-            plt.close(self._fig)
-            self._fig = None
-            self._ax = None
+        """Release backend resources (none held by sim2d)."""

@@ -1,4 +1,4 @@
-# Anthill & Hive Mind: Hardware-Agnostic LLM Robot Swarms
+# Anthill: Hardware-Agnostic LLM Robot Swarms
 
 **Anthill** is an open-source Python framework for hardware-agnostic robot swarms coordinated by an LLM orchestrator (`Queen`), executing classical or VLA/WAM `Skill` policies across unified `sim2d` (pure NumPy), `mujoco` (3D physics), and `isaac` (`anthill.adapters.isaac_sim`) backends.
 
@@ -11,14 +11,40 @@ uv sync --dev
 # Optional 3D MuJoCo backend
 uv sync --dev --extra mujoco
 
-# Optional OpenAI-compatible / Ollama LLMQueen adapter
-uv sync --dev --extra llm
+# LLM chat (`--web --llm`) and LLMQueen need no extra: `openai` is a core dependency.
+# Point them at Ollama (default, http://localhost:11434) or set LLM_PROVIDER / LLM_MODEL /
+# LLM_BASE_URL / LLM_API_KEY for another OpenAI-compatible endpoint.
 
 # Run lint, typecheck, and tests
 uv run ruff check .
 uv run mypy anthill
 uv run pytest
 ```
+
+## Web App (FastAPI + React)
+
+`anthill run --web` starts a FastAPI server (`anthill/server.py`, run by Uvicorn) that
+serves the React frontend in `web/`. The UI is built with the
+[Astryx](https://www.npmjs.com/package/@astryxdesign/core) design system and the
+`neutral` theme. Build the frontend once, and again after you change it (Node 20+ and pnpm 10):
+
+```bash
+pnpm -C web install
+pnpm -C web build   # outputs to anthill/web_dist/, which the server serves
+```
+
+For frontend development, run the simulator and the Vite dev server side by side.
+Vite proxies `/api` (HTTP and WebSocket) to the server on port 8000:
+
+```bash
+uv run anthill run --web --no-browser          # terminal 1
+pnpm -C web dev                                # terminal 2, open the printed URL
+```
+
+API: `GET /api/state`, `WS /api/ws` (live state push), `POST /api/world` (map editor),
+`POST /api/chat`, `GET /api/llm-status`, `GET /api/health`. Interactive docs are at `/api/docs`.
+Frontend conventions (template-first, no raw `<div>`, tokens over hex) are in
+`web/AGENTS.md`. Check them with `pnpm -C web doctor`.
 
 ## Anthill Quickstart (Milestones 1–8 Complete)
 
@@ -27,7 +53,7 @@ from anthill.run import RunConfig, run_swarm
 from anthill.worlds.builder import make_empty_world, add_random_obstacles
 
 world = make_empty_world(width=12.0, height=8.0)
-add_random_obstacles(world, n=6, seed=42)  # or draw walls interactively
+add_random_obstacles(world, n=6, seed=42)  # or draw a map with `anthill run --draw`
 
 summary = run_swarm(RunConfig(agents=4, seed=42), world=world)
 print(summary)  # {'agents': 4, 'steps': ..., 'successes': 4, 'success_rate': 1.0}
@@ -39,11 +65,11 @@ print(summary)  # {'agents': 4, 'steps': ..., 'successes': 4, 'success_rate': 1.
 # N agents on a WxH grid with random obstacles
 uv run anthill run --agents 4 --grid 12 8 --random-obstacles 6 --seed 42
 
-# Choose embodiment (point | kiwi | diff | mecanum), render live, save a GIF
-uv run anthill run --agents 2 --embodiment kiwi --grid 8 6 --render --gif out.gif
+# Choose embodiment (point | kiwi | diff | mecanum) and watch it in the browser
+uv run anthill run --agents 2 --embodiment kiwi --grid 8 6 --web
 
-# Interactively draw walls/obstacles, then run
-uv run anthill run --draw --agents 3
+# Draw walls/obstacles in the browser map editor, then press "Start run"
+uv run anthill run --draw --agents 3 --grid 12 8
 
 # Load a saved world layout (JSON)
 uv run anthill run --agents 4 --obstacle-file world.json
@@ -51,23 +77,28 @@ uv run anthill run --agents 4 --obstacle-file world.json
 # Live browser viewer on http://127.0.0.1:8000
 uv run anthill run --agents 6 --random-obstacles 8 --web
 
-# Keep viewer open after the run, or expose it on your LAN
-uv run anthill run --web --hold
+# Expose the web app on your LAN without opening a browser
 uv run anthill run --web --host 0.0.0.0 --port 8000 --no-browser
 
 # Benchmark every planner x Queen combination
 uv run anthill bench --csv results.csv
 ```
 
-`--web` opens a live canvas view of robots, obstacles, goals, and planned paths.
-It uses only the Python standard library and throttles the simulation to 50 Hz so
-motion is watchable. Use `--no-browser` on headless machines and open the printed URL.
+`--web` opens a live canvas view of robots, obstacles, goals, and planned paths, with
+replay controls and LLM chat. It throttles the simulation to 50 Hz so motion is
+watchable. The app keeps running after the run finishes, so you can replay it; press
+Ctrl+C to stop. Use `--no-browser` on headless machines and open the printed URL.
+There are no desktop GUI windows: all visualization and map editing happen in the browser.
 
 More runnable examples: `examples/navigation_demo.py`, `examples/colony_demo.py`,
 `examples/planning_demo.py`, and `examples/llm_queen_demo.py`.
 
-Interactive editor controls: `click` = circle obstacle, `drag` = rectangular wall,
-`r` = add 5 random obstacles, `c` = clear, `q`/`Enter` = run.
+Map editor (`--draw`, implies `--web`): pick **Wall** (drag a rectangle), **Obstacle**
+(click to place a circle of the chosen radius), or **Erase** (click an obstacle).
+`Random +5`, `Undo` (Ctrl/Cmd+Z), and `Clear` edit in bulk. Shortcuts: `W`, `O`, `E`.
+**Save map** downloads JSON you can reuse with `--obstacle-file`, and the **Load map**
+file picker opens one. **Start run** sends the map to the simulator and begins the run.
+`--random-obstacles` and `--obstacle-file` seed the editor with a starting map.
 
 ## Colony API
 
@@ -81,7 +112,7 @@ from anthill.worlds import make_warehouse_world
 
 world = make_warehouse_world()
 emb = make_kiwi_robot()
-backend = Sim2DBackend(headless=True)  # or make_backend("mujoco")
+backend = Sim2DBackend()  # or make_backend("mujoco")
 backend.reset(world, seed=42)
 
 colony = Colony(
@@ -98,112 +129,14 @@ print(metrics.success_rate, metrics.makespan)
 ## Anthill Roadmap
 
 - [x] **Milestone 1 — Scaffold**: Repo layout, `pyproject.toml`, CI, core dataclasses (`Embodiment`, `Pose`, `BodyCommand`, `AntState`, `Observation`, `Collision`, `Task`, `Assignment`, `Trails`, `Ant`, `Colony`), Protocols (`Backend`, `Skill`, `Queen`).
-- [x] **Milestone 2 — sim2d + kinematics**: `Sim2DBackend`, Matplotlib renderer, embodiments, IK tests, plus `IsaacSimAdapter` (`anthill/adapters/isaac_sim.py`).
-- [x] **Milestone 3 — Planning + navigate skill**: 8-connected A* with footprint inflation, pure-pursuit `NavigateSkill`, N-agent demo, interactive obstacle/wall editor, `anthill run` CLI.
+- [x] **Milestone 2 — sim2d + kinematics**: `Sim2DBackend`, embodiments, IK tests, plus `IsaacSimAdapter` (`anthill/adapters/isaac_sim.py`).
+- [x] **Milestone 3 — Planning + navigate skill**: 8-connected A* with footprint inflation, pure-pursuit `NavigateSkill`, N-agent demo, browser map editor, `anthill run` CLI.
 - [x] **Milestone 4 — Colony + MockQueen**: Slow/fast loops, task claims, 8-robot demo, metrics.
 - [x] **Milestone 5 — Multi-agent planning**: RRT*, prioritized space-time, CBS, ACO, benchmarks, and CLI.
 - [x] **Milestone 6 — MuJoCo backend**: Placeholder MJCF robot, parity test, passive viewer.
 - [x] **Milestone 7 — LLMQueen**: Tool schema, validation, `MockQueen` fallback, OpenAI/Ollama client adapter, fake-client tests.
 - [x] **Milestone 8 — Docs and examples**: Architecture docs, examples, final polish.
 
----
-
-# Legacy Prototype: Hive Mind Dashboard
-
-Industrial autonomous systems dashboard. LLM coordinates 6-agent swarm with AI command chat, dark/light mode, and real-time trajectory visualization.
-
-## Architecture
-
-```
-Svelte UI (port 3000) <-> FastAPI (port 8000) <-> Ollama (port 11434)
-        |                       |
-   WebSocket proxy        A* Pathfinding
-        |                       |
-   Theme engine           Agent control
-```
-
-## Quick Start
-
-```bash
-# 1. Install deps
-pip install -r requirements.txt
-
-# 2. Start Ollama (if not running)
-ollama serve &
-
-# 3. Start backend (port 8000)
-uvicorn src.backend.server_2d:app --host 0.0.0.0 --port 8000
-
-# 4. Start frontend (port 3000)
-cd src/frontend-svelte
-pnpm install
-pnpm dev
-```
-
-**Open:** http://localhost:3000
-
-## Commands
-
-Type in chat:
-- `"send all idle to warehouse_a"` - dispatch all to zone
-- `"agent 1 go to charging"` - single agent
-- `"patrol warehouse_a warehouse_b depot"` - multi-stop
-- `"stop"` / `"halt"` - e-stop all agents
-- `"scout the area"` - spread agents
-- `"report status"` - agent states
-
-Or **click the grid** to dispatch nearest idle agent.
-
-## Design System
-
-| Token | Hex | Use |
-|-------|-----|-----|
-| Safety Orange | `#FF5A00` | Hazards, e-stops, critical |
-| Cyber Cyan | `#00E5FF` | AI reasoning, trajectories |
-| Deep Slate | `#1A1D20` | Dark mode background |
-| Panel Slate | `#2A2F35` | Dark mode panels |
-| Signal White | `#F5F6F8` | Dark mode text / Light bg |
-| Steel Gray | `#7A828A` | Light mode borders |
-
-Toggle dark/light mode via header button.
-
-## Tech Stack
-
-| Layer | Tool |
-|-------|------|
-| Frontend | Svelte + TypeScript |
-| Design | Industrial Autonomous Systems |
-| Backend | FastAPI + WebSocket |
-| LLM | Ollama (gemma3:1b) |
-| Pathfinding | A* (Python) |
-| Styling | CSS custom properties |
-
-## Project Structure
-
-```
-├── src/
-│   ├── backend/
-│   │   └── server_2d.py          # FastAPI + sim engine
-│   ├── frontend-svelte/          # Svelte app
-│   │   ├── src/
-│   │   │   ├── app.css           # Design tokens
-│   │   │   ├── lib/
-│   │   │   │   ├── stores.ts     # State + WebSocket
-│   │   │   │   ├── WorldCanvas.svelte
-│   │   │   │   ├── AgentPanel.svelte
-│   │   │   │   └── ChatPanel.svelte
-│   │   │   └── routes/
-│   │   │       └── +page.svelte  # Main layout
-│   │   └── package.json
-│   └── ros2_nodes/               # ROS2 (optional)
-├── simulation/                   # Gazebo (optional)
-├── docs/
-└── requirements.txt
-```
-
 ## Docs
 
 - [Anthill Architecture](docs/ANTHILL_ARCHITECTURE.md)
-- [Legacy Dashboard Architecture](docs/ARCHITECTURE.md)
-- [Setup](docs/SETUP.md)
-- [API](docs/API.md)

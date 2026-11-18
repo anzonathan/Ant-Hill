@@ -86,7 +86,7 @@ def _build_colony(
     starts = pts[:n_ants]
     goals = pts[n_ants:]
 
-    backend = Sim2DBackend(headless=True, collision_mode=collision_mode)  # type: ignore[arg-type]
+    backend = Sim2DBackend(collision_mode=collision_mode)  # type: ignore[arg-type]
     backend.reset(world, seed=seed)
     colony = Colony(backend=backend, trails=world.to_trails(), world=world, planner=plan_astar)
     for i, (x, y) in enumerate(starts):
@@ -147,7 +147,7 @@ def test_colony_round_robin_and_auction_complete_tasks() -> None:
 def test_colony_pick_place_task() -> None:
     world = make_empty_world(10.0, 10.0, 0.25)
     emb = make_kiwi_robot()
-    backend = Sim2DBackend(headless=True, collision_mode="none")  # type: ignore[arg-type]
+    backend = Sim2DBackend(collision_mode="none")  # type: ignore[arg-type]
     backend.reset(world, seed=1)
     colony = Colony(backend=backend, trails=world.to_trails(), world=world, planner=plan_astar)
     colony.add_ant(emb, "ant_0", Pose(1.0, 1.0, 0.0))

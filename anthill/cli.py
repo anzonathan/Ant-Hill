@@ -8,7 +8,6 @@ from collections.abc import Sequence
 from anthill.eval.benchmarks import run_benchmarks
 from anthill.run import RunConfig, run_swarm
 from anthill.worlds.builder import load_world, make_empty_world
-from anthill.worlds.editor import draw_world
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -45,20 +44,19 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--obstacle-file",
         default=None,
-        help="Path to a saved world JSON file (from --draw or save_world).",
+        help="Path to a saved world JSON file (downloaded from the web editor or save_world).",
     )
     run_parser.add_argument(
         "--draw",
         action="store_true",
-        help="Open the interactive obstacle editor before running.",
+        help="Draw the map in the web viewer before running (implies --web).",
     )
     run_parser.add_argument("--steps", type=int, default=2000)
     run_parser.add_argument("--seed", type=int, default=42)
-    run_parser.add_argument("--render", action="store_true", help="Render live window.")
     run_parser.add_argument(
         "--web",
         action="store_true",
-        help="Open a live browser viewer on a local port.",
+        help="Open the live web app on a local port (keeps serving after the run until Ctrl+C).",
     )
     run_parser.add_argument("--port", type=int, default=8000, help="Web viewer port.")
     run_parser.add_argument(
@@ -72,16 +70,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not open the browser automatically with --web.",
     )
     run_parser.add_argument(
-        "--hold",
-        action="store_true",
-        help="Keep the web viewer alive after the run until Ctrl+C.",
-    )
-    run_parser.add_argument(
         "--realtime",
         action="store_true",
         help="Throttle the simulation to 50 Hz so motion is watchable.",
     )
-    run_parser.add_argument("--gif", default=None, help="Save an animated GIF to this path.")
     run_parser.add_argument(
         "--llm",
         action="store_true",
@@ -98,8 +90,6 @@ def build_parser() -> argparse.ArgumentParser:
 def _cmd_run(args: argparse.Namespace) -> int:
     if args.obstacle_file is not None:
         world = load_world(args.obstacle_file)
-    elif args.draw:
-        world = draw_world(make_empty_world(args.grid[0], args.grid[1], args.resolution))
     else:
         world = make_empty_world(args.grid[0], args.grid[1], args.resolution)
 
@@ -113,15 +103,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         random_obstacles=args.random_obstacles,
         steps=args.steps,
         seed=args.seed,
-        render=args.render,
-        gif=args.gif,
-        web=args.web,
+        web=args.web or args.draw,
         web_host=args.host,
         web_port=args.port,
         open_browser=not args.no_browser,
-        web_hold=args.hold,
-        realtime=args.realtime or args.web,
+        realtime=args.realtime or args.web or args.draw,
         llm=args.llm,
+        draw=args.draw,
     )
     summary = run_swarm(cfg, world=world)
     print(

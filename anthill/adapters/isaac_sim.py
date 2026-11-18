@@ -178,7 +178,7 @@ class LoopbackIsaacBridge:
     def __init__(self, num_rays: int = 16, max_range: float = 6.0) -> None:
         from anthill.backends.sim2d import Sim2DBackend
 
-        self._sim2d = Sim2DBackend(num_rays=num_rays, max_range=max_range, headless=True)
+        self._sim2d = Sim2DBackend(num_rays=num_rays, max_range=max_range)
         self.spawned_configs: dict[str, dict[str, Any]] = {}
         self.last_actions: dict[str, IsaacArticulationAction] = {}
 

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from anthill.backends.sim2d import CollisionMode, Sim2DBackend
+from anthill.chat import get_llm_model, make_llm_chat_handler
 from anthill.core.ant import Ant
 from anthill.core.embodiment import Embodiment
 from anthill.core.task import Task, TaskStatus
@@ -21,7 +22,6 @@ from anthill.embodiments import (
 )
 from anthill.planning.astar import plan as plan_astar
 from anthill.skills.navigate import NavigateSkill
-from anthill.chat import get_llm_model, make_llm_chat_handler
 from anthill.viewer import WebViewer, build_view_state
 from anthill.worlds.builder import add_random_obstacles, make_empty_world
 from anthill.worlds.grid import GridWorld
@@ -47,17 +47,17 @@ class RunConfig:
     random_obstacles: int = 0
     steps: int = 2000
     seed: int = 42
-    render: bool = False
-    gif: str | None = None
     goal_tol: float = 0.15
     collision_mode: CollisionMode = "slide"
     web: bool = False
     web_host: str = "127.0.0.1"
     web_port: int = 8000
     open_browser: bool = True
-    web_hold: bool = False
+    # With the web app on, keep serving after the run until Ctrl+C.
+    web_hold: bool = True
     realtime: bool = False
     llm: bool = False
+    draw: bool = False
 
 
 def _sample_free_cells(
@@ -81,8 +81,11 @@ def run_swarm(cfg: RunConfig, world: GridWorld | None = None) -> dict:
 
     Args:
         cfg: Run configuration.
-        world: Optional prebuilt world (e.g. drawn in the interactive editor).
+        world: Optional prebuilt world (e.g. loaded from JSON).
             If None, an empty world of `cfg.width` x `cfg.height` is created.
+
+    With `cfg.draw`, the web viewer opens in map-editor mode first (implies `cfg.web`);
+    the run starts once the user presses "Start run" in the browser.
     """
     if cfg.backend != "sim2d":
         raise ValueError("`run_swarm` currently supports only the 'sim2d' backend.")
@@ -91,11 +94,27 @@ def run_swarm(cfg: RunConfig, world: GridWorld | None = None) -> dict:
     if cfg.random_obstacles > 0:
         add_random_obstacles(world, n=cfg.random_obstacles, seed=cfg.seed)
 
-    backend = Sim2DBackend(
-        headless=not cfg.render,
-        record_frames=bool(cfg.gif),
-        collision_mode=cfg.collision_mode,
-    )
+    viewer: WebViewer | None = None
+    if cfg.web or cfg.draw:
+        chat_handler = make_llm_chat_handler() if cfg.llm else None
+        llm_model = get_llm_model() if cfg.llm else None
+        viewer = WebViewer(
+            host=cfg.web_host,
+            port=cfg.web_port,
+            open_browser=cfg.open_browser,
+            chat_handler=chat_handler,
+            llm_model=llm_model,
+        ).start()
+        print(f"Anthill live view: {viewer.url} (Ctrl+C to stop)")
+        if cfg.draw:
+            print("Map editor open in the browser: draw obstacles, then press Start run.")
+            try:
+                world = viewer.request_world(world)
+            except KeyboardInterrupt:
+                viewer.stop()
+                raise
+
+    backend = Sim2DBackend(collision_mode=cfg.collision_mode)
     backend.reset(world, seed=cfg.seed)
     rng = np.random.default_rng(cfg.seed)
 
@@ -132,20 +151,7 @@ def run_swarm(cfg: RunConfig, world: GridWorld | None = None) -> dict:
         Task(id=f"task_{i}", goal=goal, status=TaskStatus.IN_PROGRESS)
         for i, goal in enumerate(goals)
     ]
-    backend.set_overlay(paths=paths, tasks=tasks)
-
-    viewer: WebViewer | None = None
-    if cfg.web:
-        chat_handler = make_llm_chat_handler() if cfg.llm else None
-        llm_model = get_llm_model() if cfg.llm else None
-        viewer = WebViewer(
-            host=cfg.web_host,
-            port=cfg.web_port,
-            open_browser=cfg.open_browser,
-            chat_handler=chat_handler,
-            llm_model=llm_model,
-        ).start()
-        print(f"Anthill live view: {viewer.url} (Ctrl+C to stop)")
+    if viewer is not None:
         viewer.set_state(build_view_state(world, ants, tasks, paths, 0, 0.0))
 
     dt = 1.0 / 50.0
@@ -174,8 +180,6 @@ def run_swarm(cfg: RunConfig, world: GridWorld | None = None) -> dict:
             viewer.set_state(
                 build_view_state(world, ants, tasks, paths, steps_run, sim_time)
             )
-        if cfg.render:
-            backend.render()
         if cfg.realtime:
             elapsed = time.perf_counter() - loop_start
             if elapsed < dt:
@@ -184,8 +188,6 @@ def run_swarm(cfg: RunConfig, world: GridWorld | None = None) -> dict:
         if all(a.active_skill is not None and a.active_skill.done() for a in ants):
             break
 
-    if cfg.gif:
-        backend.save_gif(cfg.gif, fps=30)
     backend.close()
 
     successes = sum(
@@ -194,6 +196,10 @@ def run_swarm(cfg: RunConfig, world: GridWorld | None = None) -> dict:
     if viewer is not None:
         viewer.set_state(build_view_state(world, ants, tasks, paths, steps_run, sim_time))
         if cfg.web_hold:
+            print(
+                f"Run finished: {successes}/{cfg.agents} agents reached their goals. "
+                f"Web app still running at {viewer.url} (Ctrl+C to stop)."
+            )
             viewer.hold()
         viewer.stop()
 

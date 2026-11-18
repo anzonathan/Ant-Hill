@@ -70,7 +70,7 @@ from anthill.worlds import make_warehouse_world
 
 world = make_warehouse_world()
 emb = make_kiwi_robot()
-backend = Sim2DBackend(headless=True)
+backend = Sim2DBackend()
 backend.reset(world, seed=42)
 colony = Colony(backend=backend, trails=world.to_trails(), world=world, planner=plan)
 colony.add_ant(emb, "ant_0", Pose(1, 1, 0))
@@ -128,19 +128,26 @@ to `MockQueen`.
 
 `OpenAICompatibleClient` works with OpenAI and Ollama's OpenAI-compatible endpoint.
 
-## Live viewer
+## Web app
 
-`anthill run --web` starts `anthill.viewer.WebViewer`, a standard-library threaded HTTP
-server that serves a self-contained canvas UI on `http://127.0.0.1:8000/` and a JSON
-state feed at `/state`. It needs no FastAPI, Uvicorn, or Node install.
+`anthill run --web` starts `anthill.viewer.WebViewer`. It runs the FastAPI app from
+`anthill.server.create_app` on a background Uvicorn thread and serves the built React
+frontend (`web/` -> `anthill/web_dist/`) on `http://127.0.0.1:8000/`.
 
-- `WebViewer.start()` binds the port, opens the browser, and serves in a daemon thread.
-- `build_view_state(world, ants, tasks, paths, step, sim_time)` serializes the scene.
-- `WebViewer.set_state()` publishes each simulation frame; the browser polls at 10 Hz.
-- `--hold` keeps the viewer alive after the run; `--no-browser` skips auto-open.
+- `SimHub` (in `anthill/server.py`) is the thread-safe state shared by the simulation
+  loop and the server.
+- `build_view_state(world, ants, tasks, paths, step, sim_time)` serializes a run frame.
+  `WebViewer.set_state()` publishes it, and `WS /api/ws` pushes every new frame to the browser.
+- `WebViewer.request_world(world)` (`--draw`) switches the UI to the map editor and blocks
+  until the browser posts the map to `POST /api/world`. The server validates and clips it.
+- `POST /api/chat` forwards to the optional LLM chat handler (`--llm`).
+- The web app stays up after the run until Ctrl+C (`RunConfig.web_hold`, default `True`).
+  `--no-browser` skips auto-open.
 - `--realtime` (implied by `--web`) throttles the fast loop to wall-clock 50 Hz.
 
-The viewer lives in `anthill/viewer.py` and is independent of the simulation backend.
+The frontend uses the Astryx design system (`@astryxdesign/core`, `theme-neutral`), and
+the canvas resolves its colors from Astryx tokens, so it follows light and dark mode.
+The web app is independent of the simulation backend.
 
 ## Evaluation
 

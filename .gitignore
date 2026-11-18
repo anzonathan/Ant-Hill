@@ -10,3 +10,6 @@ build/
 .clangd/
 compile_commands.json
 .env
+
+# Built React web app (npm --prefix web run build)
+anthill/web_dist/

@@ -51,7 +51,7 @@ def _run_once(
 ) -> dict[str, Any]:
     scenario = get_scenario(scenario_name, seed=seed)
     embodiment = make_kiwi_robot()
-    backend = Sim2DBackend(headless=True, collision_mode="slide")
+    backend = Sim2DBackend(collision_mode="slide")
     backend.reset(scenario.world, seed=seed)
     colony = Colony(
         backend=backend,
