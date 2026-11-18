@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anthill sim2d live view</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --line:#30363d; --text:#e6edf3; --muted:#8b949e; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:14px/1.4 ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif; }
+  header { display:flex; align-items:center; justify-content:space-between; gap:16px;
+           padding:12px 18px; border-bottom:1px solid var(--line); background:var(--panel); }
+  h1 { margin:0; font-size:16px; letter-spacing:.08em; text-transform:uppercase; }
+  #status { color:var(--muted); font-variant-numeric:tabular-nums; flex:1; text-align:right; }
+  button, select, input { font:inherit; color:var(--text); background:#21262d;
+           border:1px solid var(--line); border-radius:6px; padding:7px 10px; }
+  button { cursor:pointer; }
+  button:hover { border-color:#58a6ff; }
+  button:disabled { opacity:.35; cursor:default; }
+  #sidebar-toggle { white-space:nowrap; }
+  main { display:grid; grid-template-columns:260px minmax(0,1fr) 320px;
+         height:calc(100vh - 53px); transition:grid-template-columns .18s ease; }
+  body.left-collapsed main { grid-template-columns:0 minmax(0,1fr) 320px; }
+  body.left-collapsed #left-panel { display:none; }
+  body.right-collapsed main { grid-template-columns:260px minmax(0,1fr) 0; }
+  body.right-collapsed #right-panel { display:none; }
+  body.left-collapsed.right-collapsed main { grid-template-columns:minmax(0,1fr); }
+  #stage { position:relative; min-width:0; overflow:hidden; }
+  canvas { width:100%; height:100%; display:block; }
+  #left-panel { border-right:1px solid var(--line); background:var(--panel); padding:16px; overflow:auto; }
+  #right-panel { border-left:1px solid var(--line); background:var(--panel); padding:16px; overflow:hidden;
+                 display:flex; flex-direction:column; }
+  h2 { margin:18px 0 10px; font-size:12px; letter-spacing:.12em; color:var(--muted);
+       text-transform:uppercase; }
+  h2:first-child { margin-top:0; }
+  .row { display:flex; justify-content:space-between; padding:6px 0;
+         border-bottom:1px solid #21262d; font-variant-numeric:tabular-nums; }
+  .stack { display:flex; flex-direction:column; gap:8px; margin-bottom:10px; }
+  .controls { display:flex; gap:6px; align-items:center; }
+  .controls button, .controls select { flex:1; padding:6px 8px; }
+  input[type=range] { width:100%; padding:0; background:transparent; border:0; }
+  .dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:8px; }
+  .task { display:flex; gap:8px; align-items:center; padding:5px 0; color:var(--muted); }
+  .task b { color:var(--text); font-weight:600; }
+  #empty { position:absolute; inset:0; display:grid; place-items:center; color:var(--muted); }
+  #messages { flex:1; overflow:auto; display:flex; flex-direction:column; gap:6px; margin-bottom:8px; }
+  #messages:empty::before { content:'No messages yet'; color:var(--muted); font-style:italic; }
+  .msg { padding:7px 9px; border-radius:8px; white-space:pre-wrap; word-break:break-word; }
+  .msg.user { background:#1f6feb33; border:1px solid #1f6feb66; align-self:flex-end; }
+  .msg.assistant { background:#21262d; border:1px solid var(--line); }
+  .msg.error { background:#f8514933; border:1px solid #f8514966; }
+  #chat-form { display:flex; gap:8px; flex-shrink:0; }
+  #chat-input { flex:1; }
+  .hint { color:var(--muted); font-size:12px; padding:2px 0 8px; }
+  .replay-badge { color:#ffa657; font-weight:700; letter-spacing:.08em; }
+  .panel-toggles { display:flex; gap:6px; }
+  .llm-header { display:flex; align-items:center; gap:8px; }
+  .llm-status { width:8px; height:8px; border-radius:50%; background:#f85149; }
+  .llm-status.connected { background:#2ecc71; }
+  .llm-status.checking { background:#f1c40f; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Anthill / sim2d</h1>
+  <div id="status">waiting for simulation...</div>
+  <div class="panel-toggles">
+    <button id="left-toggle" type="button">Hide controls</button>
+    <button id="right-toggle" type="button">Hide chat</button>
+  </div>
+</header>
+<main id="main">
+  <aside id="left-panel">
+    <h2>Run</h2>
+    <div class="row"><span>Step</span><span id="step">-</span></div>
+    <div class="row"><span>Sim time</span><span id="simtime">-</span></div>
+    <div class="row"><span>Robots</span><span id="robots">-</span></div>
+    <div class="row"><span>Tasks done</span><span id="tasks">-</span></div>
+
+    <h2>Replay</h2>
+    <div class="stack">
+      <input id="scrub" type="range" min="0" max="0" value="0">
+      <div class="row"><span>Frame</span><span id="frame">0 / 0</span></div>
+      <div class="controls">
+        <button id="replay-live" type="button">Live</button>
+        <button id="replay-prev" type="button" title="Previous frame">&#9664;</button>
+        <button id="replay-play" type="button" title="Play / pause">&#9654;</button>
+        <button id="replay-next" type="button" title="Next frame">&#9654;|</button>
+      </div>
+      <div class="controls">
+        <select id="replay-speed" title="Replay speed">
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1x</option>
+          <option value="2">2x</option>
+          <option value="4">4x</option>
+        </select>
+        <button id="replay-start" type="button">Replay run</button>
+      </div>
+      <div class="hint" id="replay-hint">Recording live frames...</div>
+    </div>
+
+    <h2>Agents</h2>
+    <div id="agents"></div>
+  </aside>
+  <section id="stage">
+    <canvas id="view"></canvas>
+    <div id="empty">waiting for first frame</div>
+  </section>
+  <aside id="right-panel">
+    <div class="llm-header">
+      <h2>LLM Chat</h2>
+      <span id="llm-status" class="llm-status checking" title="Checking LLM..."></span>
+    </div>
+    <div id="messages"></div>
+    <form id="chat-form">
+      <input id="chat-input" placeholder="Ask about the swarm..."
+             autocomplete="off">
+      <button id="chat-send" type="submit">Send</button>
+    </form>
+  </aside>
+</main>
+<script>
+const canvas = document.getElementById('view');
+const ctx = canvas.getContext('2d');
+const messagesEl = document.getElementById('messages');
+const COLORS = ['#00e5ff','#ff5a00','#2ecc71','#f1c40f','#9b59b6',
+                '#e74c3c','#1abc9c','#fd79a8'];
+let liveState = null;
+let history = [];
+let lastRecordedStep = -1;
+let replayMode = false;
+let replayIndex = 0;
+let replayPlaying = false;
+let replaySpeed = 1;
+let lastReplayTick = 0;
+
+async function checkLlmStatus() {
+  const el = document.getElementById('llm-status');
+  try {
+    const res = await fetch('/llm-status', {cache: 'no-store'});
+    const data = await res.json();
+    if (data.enabled && data.connected) {
+      el.className = 'llm-status connected';
+      el.title = 'LLM connected: ' + (data.model || 'unknown');
+    } else if (data.enabled) {
+      el.className = 'llm-status';
+      el.title = 'LLM error: ' + (data.error || 'not connected');
+    } else {
+      el.className = 'llm-status';
+      el.title = 'LLM not enabled (use --llm flag)';
+    }
+  } catch (err) {
+    el.className = 'llm-status';
+    el.title = 'Cannot reach server';
+  }
+}
+checkLlmStatus();
+setInterval(checkLlmStatus, 10000);
+
+async function poll() {
+  try {
+    const res = await fetch('/state', {cache: 'no-store'});
+    if (!res.ok) return;
+    const next = await res.json();
+    if (next.step !== lastRecordedStep || history.length === 0) {
+      history.push(next);
+      lastRecordedStep = next.step;
+      if (history.length > 5000) history.shift();
+      updateReplayUi();
+    }
+    liveState = next;
+  } catch (err) { /* server may be closing */ }
+}
+setInterval(poll, 50);
+poll();
+
+function currentState() {
+  if (!replayMode) return liveState;
+  return history[Math.min(replayIndex, history.length - 1)] || liveState;
+}
+
+function updateReplayUi() {
+  const scrub = document.getElementById('scrub');
+  const last = Math.max(0, history.length - 1);
+  scrub.max = String(last);
+  if (replayIndex > last) replayIndex = last;
+  scrub.value = String(replayMode ? replayIndex : last);
+  document.getElementById('frame').textContent =
+    `${(replayMode ? replayIndex : last) + 1} / ${history.length}`;
+  const empty = history.length === 0;
+  for (const id of ['replay-live','replay-prev','replay-play','replay-next','replay-start']) {
+    document.getElementById(id).disabled = empty;
+  }
+  document.getElementById('replay-live').disabled = !replayMode;
+  document.getElementById('replay-hint').textContent = replayMode
+    ? `Replaying frame ${replayIndex + 1}${replayPlaying ? ' (playing)' : ''}`
+    : `Recording live frames... (${history.length} captured)`;
+}
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+  canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+function draw(ts) {
+  requestAnimationFrame(draw);
+  if (replayMode && replayPlaying) {
+    if (ts - lastReplayTick > 100 / replaySpeed) {
+      replayIndex += 1;
+      if (replayIndex >= history.length) {
+        replayIndex = Math.max(0, history.length - 1);
+        replayPlaying = false;
+      }
+      lastReplayTick = ts;
+      updateReplayUi();
+    }
+  }
+
+  const rect = canvas.getBoundingClientRect();
+  ctx.clearRect(0, 0, rect.width, rect.height);
+  ctx.fillStyle = '#0d1117';
+  ctx.fillRect(0, 0, rect.width, rect.height);
+  const state = currentState();
+  if (!state || !state.width) return;
+
+  document.getElementById('empty').style.display = 'none';
+  const pad = 24;
+  const scale = Math.min((rect.width - pad * 2) / state.width,
+                         (rect.height - pad * 2) / state.height);
+  const ox = (rect.width - state.width * scale) / 2;
+  const oy = (rect.height - state.height * scale) / 2;
+  const px = x => ox + x * scale;
+  const py = y => oy + (state.height - y) * scale;
+
+  ctx.strokeStyle = '#21262d';
+  ctx.lineWidth = 1;
+  const grid = state.width > 20 ? 2 : 1;
+  for (let x = 0; x <= state.width; x += grid) {
+    ctx.beginPath(); ctx.moveTo(px(x), py(0)); ctx.lineTo(px(x), py(state.height)); ctx.stroke();
+  }
+  for (let y = 0; y <= state.height; y += grid) {
+    ctx.beginPath(); ctx.moveTo(px(0), py(y)); ctx.lineTo(px(state.width), py(y)); ctx.stroke();
+  }
+
+  ctx.strokeStyle = '#3b434d';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(px(0), py(state.height), state.width * scale, state.height * scale);
+
+  for (const c of state.circles) {
+    ctx.beginPath();
+    ctx.arc(px(c.x), py(c.y), Math.max(1, c.radius * scale), 0, Math.PI * 2);
+    ctx.fillStyle = '#3a4048';
+    ctx.fill();
+    ctx.strokeStyle = '#1a1d20';
+    ctx.stroke();
+  }
+  for (const r of state.rects) {
+    const x = px(r.x_min), y = py(r.y_max);
+    const w = (r.x_max - r.x_min) * scale, h = (r.y_max - r.y_min) * scale;
+    ctx.fillStyle = '#3a4048';
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = '#1a1d20';
+    ctx.strokeRect(x, y, w, h);
+  }
+
+  for (const t of state.tasks || []) {
+    const color = t.status === 'completed' ? '#2ecc71'
+                : t.status === 'failed' ? '#e74c3c' : '#f1c40f';
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    const s = 7;
+    ctx.beginPath();
+    ctx.moveTo(px(t.x) - s, py(t.y) - s); ctx.lineTo(px(t.x) + s, py(t.y) + s);
+    ctx.moveTo(px(t.x) + s, py(t.y) - s); ctx.lineTo(px(t.x) - s, py(t.y) + s);
+    ctx.stroke();
+  }
+
+  for (const [name, path] of Object.entries(state.paths || {})) {
+    if (!path || path.length < 2) continue;
+    const color = COLORS[(state.robot_index[name] || 0) % COLORS.length];
+    ctx.strokeStyle = color;
+    ctx.globalAlpha = 0.45;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([5, 5]);
+    ctx.beginPath();
+    ctx.moveTo(px(path[0][0]), py(path[0][1]));
+    for (let i = 1; i < path.length; i++) ctx.lineTo(px(path[i][0]), py(path[i][1]));
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+  }
+
+  for (const bot of state.robots || []) {
+    const color = COLORS[bot.index % COLORS.length];
+    const radius = Math.max(3, bot.radius * scale);
+    ctx.beginPath();
+    ctx.arc(px(bot.x), py(bot.y), radius, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.strokeStyle = '#03045e';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    const hx = px(bot.x + Math.cos(bot.theta) * bot.radius * 1.5);
+    const hy = py(bot.y + Math.sin(bot.theta) * bot.radius * 1.5);
+    ctx.beginPath();
+    ctx.moveTo(px(bot.x), py(bot.y));
+    ctx.lineTo(hx, hy);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.fillStyle = '#e6edf3';
+    ctx.font = '11px ui-monospace, monospace';
+    ctx.fillText(bot.name, px(bot.x) + radius + 4, py(bot.y) - 4);
+  }
+
+  const done = (state.tasks || []).filter(t => t.status === 'completed').length;
+  const mode = replayMode ? ' <span class="replay-badge">REPLAY</span>' : '';
+  document.getElementById('status').innerHTML =
+    `step ${state.step} | ${done}/${(state.tasks || []).length} tasks complete${mode}`;
+  document.getElementById('step').textContent = state.step;
+  document.getElementById('simtime').textContent = state.sim_time.toFixed(2) + ' s';
+  document.getElementById('robots').textContent = (state.robots || []).length;
+  document.getElementById('tasks').textContent =
+    `${done}/${(state.tasks || []).length}`;
+  document.getElementById('agents').innerHTML = (state.robots || []).map(bot => {
+    const color = COLORS[bot.index % COLORS.length];
+    const status = bot.task_id ? `task ${bot.task_id}` : 'idle';
+    return `<div class="task"><span class="dot" style="background:${color}"></span>` +
+           `<b>${bot.name}</b><span>${status}</span></div>`;
+  }).join('');
+}
+
+function addMessage(kind, text) {
+  const node = document.createElement('div');
+  node.className = 'msg ' + kind;
+  node.textContent = text;
+  messagesEl.appendChild(node);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  return node;
+}
+
+document.getElementById('chat-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const input = document.getElementById('chat-input');
+  const send = document.getElementById('chat-send');
+  const message = input.value.trim();
+  if (!message) return;
+  input.value = '';
+  addMessage('user', message);
+  const pending = addMessage('assistant', 'thinking...');
+  send.disabled = true;
+  try {
+    const res = await fetch('/chat', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({message})
+    });
+    const data = await res.json();
+    pending.className = 'msg ' + (res.ok ? 'assistant' : 'error');
+    pending.textContent = data.response || JSON.stringify(data);
+  } catch (err) {
+    pending.className = 'msg error';
+    pending.textContent = 'Chat error: ' + err;
+  } finally {
+    send.disabled = false;
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+});
+
+document.getElementById('left-toggle').addEventListener('click', () => {
+  document.body.classList.toggle('left-collapsed');
+  const collapsed = document.body.classList.contains('left-collapsed');
+  document.getElementById('left-toggle').textContent = collapsed ? 'Show controls' : 'Hide controls';
+  localStorage.setItem('anthill-left', collapsed ? 'collapsed' : 'open');
+  setTimeout(resize, 200);
+});
+
+document.getElementById('right-toggle').addEventListener('click', () => {
+  document.body.classList.toggle('right-collapsed');
+  const collapsed = document.body.classList.contains('right-collapsed');
+  document.getElementById('right-toggle').textContent = collapsed ? 'Show chat' : 'Hide chat';
+  localStorage.setItem('anthill-right', collapsed ? 'collapsed' : 'open');
+  setTimeout(resize, 200);
+});
+
+document.getElementById('scrub').addEventListener('input', event => {
+  replayMode = true;
+  replayPlaying = false;
+  replayIndex = Number(event.target.value);
+  updateReplayUi();
+});
+document.getElementById('replay-start').addEventListener('click', () => {
+  if (!history.length) return;
+  replayMode = true;
+  replayIndex = 0;
+  replayPlaying = true;
+  updateReplayUi();
+});
+document.getElementById('replay-live').addEventListener('click', () => {
+  replayMode = false;
+  replayPlaying = false;
+  updateReplayUi();
+});
+document.getElementById('replay-prev').addEventListener('click', () => {
+  if (!history.length) return;
+  replayMode = true;
+  replayPlaying = false;
+  replayIndex = Math.max(0, replayIndex - 1);
+  updateReplayUi();
+});
+document.getElementById('replay-next').addEventListener('click', () => {
+  if (!history.length) return;
+  replayMode = true;
+  replayPlaying = false;
+  replayIndex = Math.min(history.length - 1, replayIndex + 1);
+  updateReplayUi();
+});
+document.getElementById('replay-play').addEventListener('click', () => {
+  if (!history.length) return;
+  if (!replayMode) {
+    replayMode = true;
+    replayIndex = 0;
+  }
+  if (replayIndex >= history.length - 1) replayIndex = 0;
+  replayPlaying = !replayPlaying;
+  updateReplayUi();
+});
+document.getElementById('replay-speed').addEventListener('change', event => {
+  replaySpeed = Number(event.target.value) || 1;
+});
+
+if (localStorage.getItem('anthill-left') === 'collapsed') {
+  document.body.classList.add('left-collapsed');
+  document.getElementById('left-toggle').textContent = 'Show controls';
+}
+if (localStorage.getItem('anthill-right') === 'collapsed') {
+  document.body.classList.add('right-collapsed');
+  document.getElementById('right-toggle').textContent = 'Show chat';
+}
+
+window.addEventListener('resize', resize);
+resize();
+updateReplayUi();
+draw();
+</script>
+</body>
+</html>

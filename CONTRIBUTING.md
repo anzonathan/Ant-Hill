@@ -2,16 +2,16 @@
 
 We welcome contributions to Anthill: planners, embodiments, skills, worlds, benchmarks, and bug fixes.
 
-## Development Setup
+## Development Setup (`uv`)
 
 ```bash
-pip install -e ".[dev]"
+uv sync --dev
 ```
 
 For MuJoCo 3D physics backend tests:
 
 ```bash
-pip install -e ".[dev,mujoco]"
+uv sync --dev --extra mujoco
 ```
 
 ## Guidelines
@@ -20,4 +20,4 @@ pip install -e ".[dev,mujoco]"
 2. **Reproducibility**: Never use global random state (`random.*` or `np.random.rand`). Accept a `seed: int | None` or `np.random.Generator` instance.
 3. **Type Hints & Docstrings**: Annotate all function signatures and document public classes/methods.
 4. **Offline Testing**: Every core feature must be testable offline in `sim2d` without API keys or GPUs.
-5. **Checks**: Run `ruff check .`, `mypy anthill`, and `pytest` before opening a pull request.
+5. **Checks**: Run `uv run ruff check .`, `uv run mypy anthill`, and `uv run pytest` before opening a pull request.

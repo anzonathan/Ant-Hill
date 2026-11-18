@@ -1,64 +1,110 @@
 # Anthill & Hive Mind: Hardware-Agnostic LLM Robot Swarms
 
-**Anthill** is an open-source Python framework for hardware-agnostic robot swarms coordinated by an LLM orchestrator (`Queen`), executing classical or VLA/WAM `Skill` policies across unified `sim2d` (pure NumPy) and `mujoco` (3D physics) backends.
+**Anthill** is an open-source Python framework for hardware-agnostic robot swarms coordinated by an LLM orchestrator (`Queen`), executing classical or VLA/WAM `Skill` policies across unified `sim2d` (pure NumPy), `mujoco` (3D physics), and `isaac` (`anthill.adapters.isaac_sim`) backends.
 
-## Anthill Installation
+## Anthill Installation (`uv`)
 
 ```bash
 # Core + dev tooling (sim2d only, no GPU or MuJoCo required)
-pip install -e ".[dev]"
+uv sync --dev
 
 # Optional 3D MuJoCo backend
-pip install -e ".[dev,mujoco]"
+uv sync --dev --extra mujoco
 
 # Optional OpenAI-compatible / Ollama LLMQueen adapter
-pip install -e ".[dev,llm]"
+uv sync --dev --extra llm
+
+# Run lint, typecheck, and tests
+uv run ruff check .
+uv run mypy anthill
+uv run pytest
 ```
 
-## Anthill Quickstart (Working Now — Milestone 1 Core Abstractions)
+## Anthill Quickstart (Milestones 1–8 Complete)
 
 ```python
-import numpy as np
-from anthill import DriveType, Embodiment, Pose, Trails
+from anthill.run import RunConfig, run_swarm
+from anthill.worlds.builder import make_empty_world, add_random_obstacles
 
-# 1. Hardware-agnostic robot embodiment with inverse/forward kinematics
-kiwi = Embodiment(name="kiwi_bot", drive=DriveType.KIWI, wheel_radius=0.05, wheel_base=0.15)
-wheel_omegas = kiwi.body_to_wheel_velocities(vx=0.4, vy=0.2, wz=0.5)
-vx, vy, wz = kiwi.wheel_to_body_velocities(wheel_omegas)
+world = make_empty_world(width=12.0, height=8.0)
+add_random_obstacles(world, n=6, seed=42)  # or draw walls interactively
 
-# 2. Shared stigmergic world state: occupancy, pheromones, and atomic task claims
-trails = Trails(width=10.0, height=10.0, resolution=0.25)
-trails.deposit(2.5, 3.0, amount=1.0)
-trails.evaporate(rate=0.1)
-assert trails.claim_task("task-1", "ant-0") is True
-assert trails.claim_task("task-1", "ant-1") is False
+summary = run_swarm(RunConfig(agents=4, seed=42), world=world)
+print(summary)  # {'agents': 4, 'steps': ..., 'successes': 4, 'success_rate': 1.0}
 ```
 
-## Planned End-to-End Colony API (Milestones 2–4)
+## Command Line
+
+```bash
+# N agents on a WxH grid with random obstacles
+uv run anthill run --agents 4 --grid 12 8 --random-obstacles 6 --seed 42
+
+# Choose embodiment (point | kiwi | diff | mecanum), render live, save a GIF
+uv run anthill run --agents 2 --embodiment kiwi --grid 8 6 --render --gif out.gif
+
+# Interactively draw walls/obstacles, then run
+uv run anthill run --draw --agents 3
+
+# Load a saved world layout (JSON)
+uv run anthill run --agents 4 --obstacle-file world.json
+
+# Live browser viewer on http://127.0.0.1:8000
+uv run anthill run --agents 6 --random-obstacles 8 --web
+
+# Keep viewer open after the run, or expose it on your LAN
+uv run anthill run --web --hold
+uv run anthill run --web --host 0.0.0.0 --port 8000 --no-browser
+
+# Benchmark every planner x Queen combination
+uv run anthill bench --csv results.csv
+```
+
+`--web` opens a live canvas view of robots, obstacles, goals, and planned paths.
+It uses only the Python standard library and throttles the simulation to 50 Hz so
+motion is watchable. Use `--no-browser` on headless machines and open the printed URL.
+
+More runnable examples: `examples/navigation_demo.py`, `examples/colony_demo.py`,
+`examples/planning_demo.py`, and `examples/llm_queen_demo.py`.
+
+Interactive editor controls: `click` = circle obstacle, `drag` = rectangular wall,
+`r` = add 5 random obstacles, `c` = clear, `q`/`Enter` = run.
+
+## Colony API
 
 ```python
-# Planned (Milestones 2-4):
-# from anthill import Colony, MockQueen, Task, Trails, make_backend
-# from anthill.embodiments import make_kiwi_robot
-# from anthill.worlds import make_warehouse_world
-#
-# world = make_warehouse_world()
-# backend = make_backend("sim2d")  # or "mujoco"
-# backend.reset(world, seed=42)
-# colony = Colony(backend=backend, trails=Trails(world.width, world.height))
-# metrics = colony.run(MockQueen("nearest_free"), tasks=[Task(id="t1", goal=(8.0, 6.0))])
+from anthill import Colony, MockQueen, Task
+from anthill.backends.sim2d import Sim2DBackend
+from anthill.core.types import Pose
+from anthill.embodiments import make_kiwi_robot
+from anthill.planning.astar import plan
+from anthill.worlds import make_warehouse_world
+
+world = make_warehouse_world()
+emb = make_kiwi_robot()
+backend = Sim2DBackend(headless=True)  # or make_backend("mujoco")
+backend.reset(world, seed=42)
+
+colony = Colony(
+    backend=backend,
+    trails=world.to_trails(inflation_radius=emb.footprint_radius),
+    world=world,
+    planner=plan,
+)
+colony.add_ant(emb, "ant_0", Pose(1.0, 1.0, 0.0))
+metrics = colony.run(MockQueen("nearest_free"), tasks=[Task(id="t1", goal=(8.0, 6.0))])
+print(metrics.success_rate, metrics.makespan)
 ```
 
 ## Anthill Roadmap
 
 - [x] **Milestone 1 — Scaffold**: Repo layout, `pyproject.toml`, CI, core dataclasses (`Embodiment`, `Pose`, `BodyCommand`, `AntState`, `Observation`, `Collision`, `Task`, `Assignment`, `Trails`, `Ant`, `Colony`), Protocols (`Backend`, `Skill`, `Queen`).
-- [ ] **Milestone 2 — sim2d + kinematics**: `Sim2DBackend`, Matplotlib renderer, embodiments, IK tests.
-- [ ] **Milestone 3 — Planning + navigate skill**: 8-connected A* with footprint inflation, path follower, single-robot demo.
-- [ ] **Milestone 4 — Colony + MockQueen**: Slow/fast loops, task claims, 8-robot demo, metrics.
-- [ ] **Milestone 5 — Multi-agent planning**: RRT*, prioritized space-time, CBS, ACO, benchmarks, and CLI.
-- [ ] **Milestone 6 — MuJoCo backend**: Placeholder MJCF robot, parity test, passive viewer.
-- [ ] **Milestone 7 — LLMQueen**: Tool schema, validation, `MockQueen` fallback, OpenAI/Ollama client adapter, fake-client tests.
-- [ ] **Milestone 8 — Docs and examples**: Architecture docs, examples, final polish.
+- [x] **Milestone 2 — sim2d + kinematics**: `Sim2DBackend`, Matplotlib renderer, embodiments, IK tests, plus `IsaacSimAdapter` (`anthill/adapters/isaac_sim.py`).
+- [x] **Milestone 3 — Planning + navigate skill**: 8-connected A* with footprint inflation, pure-pursuit `NavigateSkill`, N-agent demo, interactive obstacle/wall editor, `anthill run` CLI.
+- [x] **Milestone 4 — Colony + MockQueen**: Slow/fast loops, task claims, 8-robot demo, metrics.
+- [x] **Milestone 5 — Multi-agent planning**: RRT*, prioritized space-time, CBS, ACO, benchmarks, and CLI.
+- [x] **Milestone 6 — MuJoCo backend**: Placeholder MJCF robot, parity test, passive viewer.
+- [x] **Milestone 7 — LLMQueen**: Tool schema, validation, `MockQueen` fallback, OpenAI/Ollama client adapter, fake-client tests.
+- [x] **Milestone 8 — Docs and examples**: Architecture docs, examples, final polish.
 
 ---
 
@@ -157,6 +203,7 @@ Toggle dark/light mode via header button.
 
 ## Docs
 
-- [Architecture](docs/ARCHITECTURE.md)
+- [Anthill Architecture](docs/ANTHILL_ARCHITECTURE.md)
+- [Legacy Dashboard Architecture](docs/ARCHITECTURE.md)
 - [Setup](docs/SETUP.md)
 - [API](docs/API.md)

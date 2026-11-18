@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npx skills use:*)",
+      "Bash(tee:*)",
+      "Skill(caveman)",
+      "Bash(python:*)",
+      "Bash(uv run python:*)",
+      "Bash(ls:*)",
+      "Bash(xxd:*)",
+      "Bash(uv pip install:*)",
+      "Bash(python3:*)",
+      "Bash(MUJOCO_GL=egl uv run python:*)",
+      "Bash(for f in meshes/*.stl)",
+      "Bash(done)"
+    ]
+  }
+}

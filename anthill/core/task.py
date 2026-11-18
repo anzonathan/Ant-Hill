@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 
 class TaskStatus(str, Enum):
@@ -46,4 +47,4 @@ class Assignment:
     ant_name: str
     task_id: str
     skill_name: str = "navigate"
-    target: tuple[float, float] | None = None
+    target: Any = None

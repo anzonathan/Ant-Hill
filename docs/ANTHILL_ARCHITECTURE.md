@@ -1,0 +1,166 @@
+# Anthill Architecture
+
+Anthill is the hardware-agnostic swarm framework in this repository. It separates
+orchestration, planning, control, and simulation behind small protocols so the same
+colony can run in pure NumPy (`sim2d`), MuJoCo (`mujoco`), Isaac Sim (`isaac`), or on
+real robots (`real`).
+
+## Layer map
+
+```
+            +---------------------------+
+            |  Queen (slow loop)        |
+            |  MockQueen / LLMQueen     |
+            +-------------+-------------+
+                          | Assignment[]
+                          v
+            +---------------------------+
+            |  Colony coordinator       |
+            |  claims, loops, metrics   |
+            +------+-------------+------+
+                   |             |
+          Backend  |             |  Skill (fast loop)
+                   v             v
+        +------------------+  +------------------+
+        | sim2d / mujoco / |  | navigate         |
+        | isaac / real     |  | pick_place / VLA |
+        +------------------+  +------------------+
+                   |
+                   v
+        +------------------+
+        | GridWorld/Trails |
+        | occupancy,       |
+        | pheromones,      |
+        | task claims      |
+        +------------------+
+```
+
+## Core objects
+
+| Object | Location | Responsibility |
+|--------|----------|----------------|
+| `Pose`, `AntState`, `BodyCommand`, `Observation`, `Collision` | `anthill/core/types.py` | Backend-neutral state and commands |
+| `Embodiment` | `anthill/core/embodiment.py` | Geometry, limits, joint map, IK/FK for kiwi/mecanum/diff/holonomic bases |
+| `Task`, `Assignment` | `anthill/core/task.py` | Work items and Queen decisions |
+| `Trails` | `anthill/core/trails.py` | Occupancy grid, pheromones, atomic task claim registry |
+| `Ant` | `anthill/core/ant.py` | Per-robot runtime: state, active skill, current task, distance |
+| `Colony` | `anthill/core/colony.py` | Owns backend/ants/trails; runs slow Queen loop and fast skill loop |
+| `ColonyMetrics` | `anthill/core/metrics.py` | Success rate, makespan, path length, collisions, idle fraction, planning time |
+
+## Control loops
+
+`Colony.run` executes two nested rates:
+
+- **Slow loop** (`replan_hz`, default `2 Hz`): calls `Queen.plan(snapshot, tasks)` and
+  applies valid assignments.
+- **Fast loop** (`control_hz`, default `50 Hz`): steps each active `Skill`, sends
+  `BodyCommand`s to the backend, updates ant state, counts collisions, and finalizes
+  completed skills.
+
+Task claims are atomic through `Trails.claim_task`, so two ants can never execute the
+same task. Completed tasks are never re-claimable.
+
+```python
+from anthill import Colony, MockQueen, Task
+from anthill.backends.sim2d import Sim2DBackend
+from anthill.core.types import Pose
+from anthill.embodiments import make_kiwi_robot
+from anthill.planning.astar import plan
+from anthill.worlds import make_warehouse_world
+
+world = make_warehouse_world()
+emb = make_kiwi_robot()
+backend = Sim2DBackend(headless=True)
+backend.reset(world, seed=42)
+colony = Colony(backend=backend, trails=world.to_trails(), world=world, planner=plan)
+colony.add_ant(emb, "ant_0", Pose(1, 1, 0))
+metrics = colony.run(MockQueen("nearest_free"), [Task(id="t0", goal=(8, 8))])
+```
+
+## Backends
+
+All backends implement `anthill.backends.base.Backend`:
+
+```python
+reset(world, seed) -> None
+spawn(embodiment, name, pose) -> None
+step(commands: dict[str, BodyCommand], dt) -> None
+get_state(name) -> AntState
+get_observation(name) -> Observation
+check_collisions() -> list[Collision]
+render() -> None
+close() -> None
+```
+
+- `sim2d` is always available and is the CI reference backend.
+- `mujoco` requires `uv sync --extra mujoco`; import never fails when MuJoCo is absent.
+- `isaac` uses the `IsaacSimAdapter` bridge and does not require Isaac Sim at import time.
+- `real` is the hardware integration point.
+
+## Planners
+
+Every planner uses `plan(world, starts, goals, footprint_radius, ...) -> dict[str, Path]`.
+
+| Planner | Module | Notes |
+|---------|--------|-------|
+| A* | `anthill/planning/astar.py` | 8-connected grid, inflated footprint, fast baseline |
+| RRT* | `anthill/planning/rrt_star.py` | Continuous sampling, rewiring, deterministic seed |
+| Prioritized space-time | `anthill/planning/prioritized.py` | Reserves vertices and edges in time order |
+| CBS | `anthill/planning/cbs.py` | Conflict tree with capped expansion and prioritized fallback |
+| ACO | `anthill/planning/aco.py` | Pheromone-guided grid search, deterministic seed |
+
+`NavigateSkill` accepts any planner with that signature. Passing `world` and `planner`
+to `Colony` is enough to switch planners.
+
+## Queens
+
+`MockQueen` provides deterministic offline allocation strategies:
+
+- `nearest_free`: greedy nearest idle ant per task.
+- `round_robin`: stable rotating task order.
+- `auction`: all ant/task bids sorted by distance.
+
+`LLMQueen` wraps any `LLMClient` whose `complete_with_tools` returns
+`[{"name": "assign_task", "arguments": {...}}]`. Tool calls are validated against the
+live snapshot: ant must be idle, task must be pending and unclaimed, skill and target
+must be valid. Any provider exception, malformed call, or invalid argument falls back
+to `MockQueen`.
+
+`OpenAICompatibleClient` works with OpenAI and Ollama's OpenAI-compatible endpoint.
+
+## Live viewer
+
+`anthill run --web` starts `anthill.viewer.WebViewer`, a standard-library threaded HTTP
+server that serves a self-contained canvas UI on `http://127.0.0.1:8000/` and a JSON
+state feed at `/state`. It needs no FastAPI, Uvicorn, or Node install.
+
+- `WebViewer.start()` binds the port, opens the browser, and serves in a daemon thread.
+- `build_view_state(world, ants, tasks, paths, step, sim_time)` serializes the scene.
+- `WebViewer.set_state()` publishes each simulation frame; the browser polls at 10 Hz.
+- `--hold` keeps the viewer alive after the run; `--no-browser` skips auto-open.
+- `--realtime` (implied by `--web`) throttles the fast loop to wall-clock 50 Hz.
+
+The viewer lives in `anthill/viewer.py` and is independent of the simulation backend.
+
+## Evaluation
+
+- `anthill.eval.scenarios.get_scenario(name, seed)` builds `empty`, `warehouse`,
+  `cluttered`, and `corridor` scenarios with deterministic starts, goals, and tasks.
+- `anthill.eval.benchmarks.run_benchmarks(csv, seed)` runs every planner x Queen
+  combination and records success, collisions, makespan, path length, and planning time.
+- `uv run anthill run ...` runs a navigation swarm.
+- `uv run anthill bench --csv results.csv` writes benchmark rows.
+
+## Reproducibility and testing
+
+- No global RNG: every sampler accepts `seed` or a `numpy.random.Generator`.
+- Core behavior is testable offline with `sim2d`; optional extras are skipped cleanly.
+- CI runs `ruff`, `mypy`, and `pytest` on Python 3.10–3.12.
+
+## Extension points
+
+1. Add an embodiment in `anthill/embodiments/` returning an `Embodiment`.
+2. Add a planner in `anthill/planning/` with the shared signature.
+3. Add a backend in `anthill/backends/` implementing `Backend`.
+4. Add a skill in `anthill/skills/` implementing `Skill`.
+5. Add a Queen in `anthill/queen/` implementing `Queen.plan`.

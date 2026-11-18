@@ -185,10 +185,10 @@ def test_mujoco_optional_import_and_make_backend() -> None:
 
 def test_cli_parser_and_asset_loader() -> None:
     parser = build_parser()
-    args = parser.parse_args(["run", "--backend", "sim2d", "--ants", "6"])
+    args = parser.parse_args(["run", "--backend", "sim2d", "--agents", "6"])
     assert args.command == "run"
     assert args.backend == "sim2d"
-    assert args.ants == 6
+    assert args.agents == 6
 
     with pytest.raises(FileNotFoundError, match="Robot asset"):
         resolve_asset_path("assets/nonexistent_robot.urdf")

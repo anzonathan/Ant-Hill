@@ -31,12 +31,30 @@ dependencies = [
 
 [project.optional-dependencies]
 mujoco = [
-    "mujoco>=3.0.0",
+    "mujoco>=3.0.0,<3.2.0",  # 3.1.x has pre-built wheels
+    "mujoco-python-viewer>=0.1.4",
+    "glfw>=2.6.0",
 ]
 llm = [
     "openai>=1.0.0",
     "httpx>=0.24.0",
 ]
+dashboard = [
+    "networkx>=3.0",
+    "fastapi>=0.100.0",
+    "uvicorn>=0.23.0",
+    "websockets>=11.0",
+    "openai>=1.0.0",
+    "httpx>=0.24.0",
+    "pyyaml>=6.0",
+]
+dev = [
+    "pytest>=7.4.0",
+    "ruff>=0.4.0",
+    "mypy>=1.8.0",
+]
+
+[dependency-groups]
 dev = [
     "pytest>=7.4.0",
     "ruff>=0.4.0",

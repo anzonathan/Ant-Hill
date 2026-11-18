@@ -1,10 +1,19 @@
 """Anthill: hardware-agnostic robot swarms coordinated by an LLM orchestrator."""
 
+from anthill.adapters import (
+    IsaacArticulationAction,
+    IsaacSimAdapter,
+    IsaacSimBridge,
+    LoopbackIsaacBridge,
+    embodiment_to_isaac_articulation_cfg,
+    is_isaac_sim_available,
+)
 from anthill.backends import (
     Backend,
     MuJoCoBackend,
     RealBackend,
     Sim2DBackend,
+    build_scene_xml,
     is_mujoco_available,
     make_backend,
 )
@@ -29,9 +38,24 @@ from anthill.core import (
     TaskType,
     Trails,
 )
-from anthill.queen import LLMClient, LLMQueen, MockQueen, Queen
+from anthill.queen import (
+    LLMClient,
+    LLMQueen,
+    MockQueen,
+    OllamaLLMClient,
+    OpenAICompatibleClient,
+    OpenAILLMClient,
+    Queen,
+)
 from anthill.skills import NavigateSkill, PickSkill, PlaceSkill, Skill, VLASkill
-from anthill.worlds import CircleObstacle, GridWorld, RectObstacle
+from anthill.viewer import WebViewer, build_view_state
+from anthill.worlds import (
+    CircleObstacle,
+    GridWorld,
+    RectObstacle,
+    WorldObject,
+    make_warehouse_world,
+)
 
 __version__ = "0.1.0"
 
@@ -42,6 +66,7 @@ __all__ = [
     "Assignment",
     "Backend",
     "BodyCommand",
+    "build_scene_xml",
     "CircleObstacle",
     "Collision",
     "Colony",
@@ -50,13 +75,20 @@ __all__ = [
     "DriveType",
     "Embodiment",
     "GridWorld",
+    "IsaacArticulationAction",
+    "IsaacSimAdapter",
+    "IsaacSimBridge",
     "JointMap",
     "LLMClient",
     "LLMQueen",
+    "LoopbackIsaacBridge",
     "MockQueen",
     "MuJoCoBackend",
     "NavigateSkill",
     "Observation",
+    "OllamaLLMClient",
+    "OpenAICompatibleClient",
+    "OpenAILLMClient",
     "Path",
     "PickSkill",
     "PlaceSkill",
@@ -71,7 +103,13 @@ __all__ = [
     "TaskType",
     "Trails",
     "VLASkill",
+    "WebViewer",
+    "build_view_state",
+    "WorldObject",
     "__version__",
+    "embodiment_to_isaac_articulation_cfg",
+    "is_isaac_sim_available",
     "is_mujoco_available",
     "make_backend",
+    "make_warehouse_world",
 ]
