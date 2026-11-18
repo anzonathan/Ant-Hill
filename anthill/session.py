@@ -1,0 +1,758 @@
+"""A live simulation session and the mission runner that drives it from the web app.
+
+`LiveSim` is one session: the stepping loop plus the chat commands that re-task robots.
+`build_session` creates step 0 of a session from a `SessionConfig` deterministically, so
+the same config always produces the same starts, goals, and plans.
+
+`MissionRunner` owns the current session in web mode. Each frame it handles mission
+controls from the browser (pause, resume, speed, go to step, checkpoints, save, load,
+new session), applies chat tool calls (recording them), replays recorded commands at
+their steps, and pushes the state. See `anthill.mission` for the file format.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from anthill.backends.sim2d import Sim2DBackend
+from anthill.core.ant import Ant
+from anthill.core.embodiment import Embodiment
+from anthill.core.task import Task, TaskStatus
+from anthill.core.types import AntState, BodyCommand, Pose
+from anthill.embodiments import (
+    make_diff_drive_robot,
+    make_kiwi_robot,
+    make_mecanum_robot,
+    make_point_robot,
+)
+from anthill.mission import (
+    Checkpoint,
+    Mission,
+    RecordedCommand,
+    SessionConfig,
+    load_mission,
+    resolve_mission_file,
+)
+from anthill.planning.astar import plan as plan_astar
+from anthill.server import SimHub
+from anthill.skills.navigate import NavigateSkill
+from anthill.task_history import TaskHistory
+from anthill.viewer import WebViewer, build_view_state
+from anthill.worlds.builder import (
+    add_random_obstacles,
+    make_empty_world,
+    world_from_dict,
+    world_to_dict,
+)
+from anthill.worlds.grid import GridWorld
+
+EMBODIMENT_FACTORIES: dict[str, Callable[[], Embodiment]] = {
+    "point": make_point_robot,
+    "kiwi": make_kiwi_robot,
+    "diff": make_diff_drive_robot,
+    "mecanum": make_mecanum_robot,
+}
+
+MAX_AGENTS = 32
+MAX_RANDOM_OBSTACLES = 60
+
+
+def sample_free_cells(
+    world: GridWorld,
+    n: int,
+    footprint: float,
+    rng: np.random.Generator,
+) -> list[tuple[float, float]]:
+    occ = world.to_occupancy_grid(inflation_radius=footprint)
+    free = np.argwhere(~occ)
+    if free.shape[0] < n * 2:
+        raise ValueError(
+            f"Not enough free cells for {n} starts + {n} goals; found {free.shape[0]}."
+        )
+    idx = rng.choice(free.shape[0], size=n * 2, replace=False)
+    return [world.cell_to_world(int(r), int(c)) for r, c in free[idx]]
+
+
+def build_session(config: SessionConfig) -> LiveSim:
+    """Step 0 of a session: spawn robots at seeded starts and assign seeded goals."""
+    if config.embodiment not in EMBODIMENT_FACTORIES:
+        raise ValueError(
+            f"unknown embodiment '{config.embodiment}'. "
+            f"Choose from: {', '.join(EMBODIMENT_FACTORIES)}"
+        )
+    if not 1 <= config.agents <= MAX_AGENTS:
+        raise ValueError(f"agents must be between 1 and {MAX_AGENTS}")
+    # Always build from the dict so a replay sees exactly the recorded world.
+    world = world_from_dict(config.world)
+    backend = Sim2DBackend(collision_mode=config.collision_mode)  # type: ignore[arg-type]
+    backend.reset(world, seed=config.seed)
+    rng = np.random.default_rng(config.seed)
+
+    emb = EMBODIMENT_FACTORIES[config.embodiment]()
+    footprint = emb.footprint_radius
+    free_pts = sample_free_cells(world, config.agents, footprint, rng)
+    starts = free_pts[: config.agents]
+    goals = free_pts[config.agents :]
+
+    ants: list[Ant] = []
+    for i, (sx, sy) in enumerate(starts):
+        name = f"ant_{i}"
+        pose = Pose(x=sx, y=sy, theta=0.0)
+        backend.spawn(emb, name, pose)
+        ants.append(Ant(name=name, embodiment=emb, state=AntState(name=name, pose=pose)))
+
+    start_map = {a.name: (a.state.pose.x, a.state.pose.y) for a in ants}
+    goal_map = {a.name: goals[i] for i, a in enumerate(ants)}
+    paths = plan_astar(world, start_map, goal_map, footprint)
+
+    sim = LiveSim(world, backend, ants, footprint, config.goal_tol, paths)
+    for a, goal in zip(ants, goals, strict=True):
+        sim.assign(a, goal, path=None, kind="task")
+    return sim
+
+
+class LiveSim:
+    """The stepping loop plus the chat commands that re-task robots while it runs."""
+
+    DT = 1.0 / 50.0
+
+    def __init__(
+        self,
+        world: GridWorld,
+        backend: Sim2DBackend,
+        ants: list[Ant],
+        footprint: float,
+        goal_tol: float,
+        paths: dict[str, list[tuple[float, float]]],
+    ) -> None:
+        self.world = world
+        self.backend = backend
+        self.ants = {a.name: a for a in ants}
+        self.order = [a.name for a in ants]
+        self.footprint = footprint
+        self.goal_tol = goal_tol
+        self.paths = dict(paths)
+        self.tasks: list[Task] = []
+        self.ant_task: dict[str, Task] = {}
+        self.steps = 0
+        self.sim_time = 0.0
+        self.history = TaskHistory()
+        self._occupancy = world.to_occupancy_grid(inflation_radius=footprint)
+        self._loop_start = time.perf_counter()
+        self._n_task = 0
+        self._n_cmd = 0
+
+    # -- task bookkeeping ---------------------------------------------------
+    def assign(
+        self,
+        ant: Ant,
+        goal: tuple[float, float],
+        path: list[tuple[float, float]] | None,
+        kind: str,
+    ) -> Task:
+        self._n_cmd += kind != "task"
+        task_id = f"task_{self._n_task}" if kind == "task" else f"cmd_{self._n_cmd}"
+        self._n_task += kind == "task"
+        self._cancel(ant.name, f"replaced by {task_id}")
+        skill = NavigateSkill(
+            world=self.world,
+            planner=plan_astar,
+            footprint_radius=self.footprint,
+            goal_tol=self.goal_tol,
+        )
+        skill.start(ant, path if path else goal)
+        ant.active_skill = skill
+        task = Task(id=task_id, goal=goal, status=TaskStatus.IN_PROGRESS, assigned_to=ant.name)
+        self.tasks.append(task)
+        self.ant_task[ant.name] = task
+        ant.current_task_id = task_id
+        if path:
+            self.paths[ant.name] = path
+        pose = ant.state.pose
+        self.history.start(
+            task_id,
+            ant.name,
+            kind,
+            goal,
+            self.paths.get(ant.name, []),
+            self.steps,
+            self.sim_time,
+            (pose.x, pose.y, pose.theta),
+            detail="from chat" if kind == "command" else "initial goal",
+        )
+        return task
+
+    def _pose(self, name: str) -> tuple[float, float, float]:
+        pose = self.ants[name].state.pose
+        return (pose.x, pose.y, pose.theta)
+
+    def _cancel(self, name: str, reason: str = "cancelled") -> None:
+        task = self.ant_task.pop(name, None)
+        if task is not None and task.status == TaskStatus.IN_PROGRESS:
+            task.status = TaskStatus.FAILED
+            self.history.finish(
+                task.id, "cancelled", self.steps, self.sim_time, self._pose(name), reason
+            )
+        ant = self.ants[name]
+        ant.active_skill = None
+        ant.current_task_id = None
+        self.paths.pop(name, None)
+
+    # -- chat commands --------------------------------------------------------
+    def apply(self, name: str, args: dict) -> str:
+        """Apply one chat tool call; returns a summary or raises ValueError."""
+        return self.apply_detailed(name, args)["detail"]
+
+    def apply_detailed(self, name: str, args: dict) -> dict:
+        """Apply one chat tool call; returns detail, task_id, agent_ids or raises ValueError."""
+        if name == "move_robot":
+            return self._move(args)
+        if name == "stop_robot":
+            return self._stop(args)
+        raise ValueError(f"unknown tool '{name}'")
+
+    def _robot(self, value: object) -> Ant:
+        robot = str(value or "").strip()
+        if robot not in self.ants:
+            raise ValueError(f"unknown robot '{robot}'. Robots: {', '.join(self.order)}")
+        return self.ants[robot]
+
+    def _move(self, args: dict) -> dict:
+        ant = self._robot(args.get("robot"))
+        try:
+            x, y = float(args["x"]), float(args["y"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("x and y must be numbers") from exc
+        w, h = self.world.width, self.world.height
+        if not (0.0 <= x <= w and 0.0 <= y <= h):
+            raise ValueError(f"target ({x:.2f}, {y:.2f}) is outside the {w:g} x {h:g} m world")
+        row, col = self.world.world_to_cell(x, y)
+        if self._occupancy[row, col]:
+            raise ValueError(f"target ({x:.2f}, {y:.2f}) is inside or too close to an obstacle")
+        pose = ant.state.pose
+        planned = plan_astar(
+            self.world, {ant.name: (pose.x, pose.y)}, {ant.name: (x, y)}, self.footprint
+        ).get(ant.name, [])
+        if not planned:
+            raise ValueError(f"no collision-free path from {ant.name} to ({x:.2f}, {y:.2f})")
+        path = [(float(px), float(py)) for px, py in planned]
+        if math.hypot(path[-1][0] - x, path[-1][1] - y) > 1e-6:
+            path.append((x, y))
+        task = self.assign(ant, (x, y), path=path, kind="command")
+        length = sum(math.dist(a, b) for a, b in zip(path, path[1:], strict=False))
+        return {
+            "detail": (
+                f"{ant.name} heading to ({x:.2f}, {y:.2f}) as {task.id}: "
+                f"{length:.1f} m path, {len(path)} waypoints"
+            ),
+            "task_id": task.id,
+            "agent_ids": [ant.name],
+        }
+
+    def _stop(self, args: dict) -> dict:
+        target = str(args.get("robot") or "").strip()
+        names = self.order if target.lower() == "all" else [self._robot(target).name]
+        cancelled = [self.ant_task[n].id for n in names if n in self.ant_task]
+        for name in names:
+            self._cancel(name, "stopped by stop_robot")
+        return {
+            "detail": f"stopped {', '.join(names)}",
+            "task_id": ",".join(cancelled) or None,
+            "agent_ids": names,
+        }
+
+    # -- stepping -------------------------------------------------------------
+    def tick(self, hub: SimHub | None, viewer: WebViewer | None, realtime: bool) -> None:
+        if hub is not None:
+            for command in hub.drain_commands():
+                try:
+                    outcome = self.apply_detailed(command.name, command.args)
+                    command.resolve(
+                        True,
+                        outcome["detail"],
+                        task_id=outcome.get("task_id"),
+                        agent_ids=outcome.get("agent_ids", []),
+                    )
+                except ValueError as exc:
+                    command.resolve(False, str(exc))
+
+        self.steps += 1
+        self.sim_time += self.DT
+        commands: dict[str, BodyCommand] = {}
+        for name in self.order:
+            ant = self.ants[name]
+            skill = ant.active_skill
+            if skill is not None and not skill.done():
+                commands[name] = skill.step(ant, self.backend.get_observation(name))
+            else:
+                commands[name] = BodyCommand()
+        self.backend.step(commands, self.DT)
+        for name in self.order:
+            ant = self.ants[name]
+            ant.state = self.backend.get_state(name)
+            skill = ant.active_skill
+            task = self.ant_task.get(name)
+            if skill is not None and skill.done() and task is not None:
+                if task.status == TaskStatus.IN_PROGRESS:
+                    ok = skill.success()
+                    task.status = TaskStatus.COMPLETED if ok else TaskStatus.FAILED
+                    self.history.finish(
+                        task.id,
+                        task.status.value,
+                        self.steps,
+                        self.sim_time,
+                        self._pose(name),
+                        "reached goal" if ok else "gave up (timed out or blocked)",
+                    )
+                ant.current_task_id = None
+        self.history.sample(
+            self.steps, self.sim_time, {name: self._pose(name) for name in self.order}
+        )
+
+        if viewer is not None:
+            viewer.set_state(self.view_state())
+        if realtime:
+            elapsed = time.perf_counter() - self._loop_start
+            if elapsed < self.DT:
+                time.sleep(self.DT - elapsed)
+            self._loop_start = time.perf_counter()
+
+    def view_state(self) -> dict:
+        return build_view_state(
+            self.world,
+            [self.ants[n] for n in self.order],
+            self.tasks,
+            self.paths,
+            self.steps,
+            self.sim_time,
+        )
+
+
+class MissionRunner:
+    """Drives the web app's current session and records it as a mission.
+
+    Recording model: `mission.commands` is the command timeline of the current session.
+    `cursor` is the index of the next recorded command not yet applied. When the session
+    is behind the end of the recording (after "go to step" or loading a mission),
+    running replays the recorded commands at their steps. A new chat command issued
+    there branches the recording: later commands and checkpoints are dropped.
+
+    Jumping to a step re-simulates from the nearest keyframe: a deep copy of the
+    session taken every `keyframe_every` steps (about 4 ms each), so a jump never
+    replays more than a few hundred steps.
+    """
+
+    SPEEDS = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0)
+    KEYFRAME_EVERY = 250
+    MAX_KEYFRAMES = 240
+
+    def __init__(
+        self,
+        hub: SimHub,
+        mission_dir: str | Path,
+        run_id: str | None = None,
+    ) -> None:
+        self.hub = hub
+        self.mission_dir = Path(mission_dir)
+        self.run_id = run_id
+        self.sim: LiveSim | None = None
+        self.mission: Mission | None = None
+        self.cursor = 0
+        self.paused = False
+        self.speed = 1.0
+        self.session_id = 0
+        self.saved_file: str | None = None
+        self.is_dirty = False
+        self.notice: str | None = None
+        # Options for the new session waiting on the browser map editor.
+        self._pending_new: dict[str, Any] | None = None
+        self._frame_start = time.perf_counter()
+        # step -> (deep copy of the session at that step, cursor at that step)
+        self._keyframes: dict[int, tuple[LiveSim, int]] = {}
+        self._keyframe_every = self.KEYFRAME_EVERY
+        hub.mission_dir = self.mission_dir
+        hub.controls_enabled = True
+
+    # -- session lifecycle ----------------------------------------------------
+    def start(
+        self,
+        config: SessionConfig,
+        name: str | None = None,
+        mission: Mission | None = None,
+        saved_file: str | None = None,
+        paused: bool = False,
+    ) -> None:
+        """Replace the current session with step 0 of `config` (or of `mission`)."""
+        sim = build_session(mission.config if mission is not None else config)
+        self.session_id += 1
+        self.sim = sim
+        self.mission = mission or Mission(
+            name=name or f"Mission {self.session_id}",
+            config=config,
+            run_id=self.run_id,
+        )
+        self.cursor = 0
+        self._keyframes = {}
+        self._keyframe_every = self.KEYFRAME_EVERY
+        self.paused = paused
+        self.saved_file = saved_file
+        self.is_dirty = mission is None
+        self.notice = None
+        self.hub.task_history = sim.history
+        self.hub.accepting_commands = True
+        self.push()
+
+    def load_file(self, path: str | Path, paused: bool = False) -> None:
+        mission = load_mission(path)
+        self.start(mission.config, mission=mission, saved_file=Path(path).name, paused=paused)
+
+    @property
+    def is_editing(self) -> bool:
+        return self._pending_new is not None
+
+    @property
+    def is_replaying(self) -> bool:
+        if self.sim is None or self.mission is None:
+            return False
+        return self.cursor < len(self.mission.commands) or self.sim.steps < self.mission.end_step
+
+    # -- one frame ----------------------------------------------------------------
+    def run_frame(self, realtime: bool = True) -> None:
+        """Handle controls and chat commands, advance the sim, push state, then pace."""
+        self._handle_controls()
+        if self.is_editing:
+            world = self.hub.take_world()
+            if world is not None:
+                self._finish_new_session(world)
+            self._pace(LiveSim.DT)
+            return
+        self._handle_tool_commands()
+        if self.paused or self.sim is None:
+            self.push()
+            self._pace(LiveSim.DT)
+            return
+        ticks = max(1, int(self.speed))
+        for _ in range(ticks):
+            self._advance()
+        self.push()
+        if realtime:
+            self._pace(ticks * LiveSim.DT / self.speed)
+        else:
+            self._frame_start = time.perf_counter()
+
+    def _pace(self, period: float) -> None:
+        elapsed = time.perf_counter() - self._frame_start
+        if elapsed < period:
+            time.sleep(period - elapsed)
+        self._frame_start = time.perf_counter()
+
+    def _apply_due(self, sim: LiveSim) -> None:
+        """Apply the recorded commands scheduled for `sim.steps`."""
+        assert self.mission is not None
+        commands = self.mission.commands
+        while self.cursor < len(commands) and commands[self.cursor].step <= sim.steps:
+            recorded = commands[self.cursor]
+            self.cursor += 1
+            try:
+                sim.apply_detailed(recorded.name, recorded.args)
+            except ValueError as exc:  # recorded commands succeeded once; flag drift
+                self.notice = f"Replay of {recorded.name} at step {recorded.step} failed: {exc}"
+
+    def _step(self, sim: LiveSim) -> None:
+        """Apply due recorded commands, tick once, and keep a keyframe when one is due."""
+        self._apply_due(sim)
+        sim.tick(None, None, realtime=False)
+        if sim.steps % self._keyframe_every == 0 and sim.steps not in self._keyframes:
+            self._keyframes[sim.steps] = (copy.deepcopy(sim), self.cursor)
+            if len(self._keyframes) > self.MAX_KEYFRAMES:
+                self._keyframe_every *= 2
+                self._keyframes = {
+                    k: v for k, v in self._keyframes.items() if k % self._keyframe_every == 0
+                }
+
+    def _advance(self) -> None:
+        assert self.sim is not None and self.mission is not None
+        self._step(self.sim)
+        if self.sim.steps > self.mission.end_step:
+            self.mission.end_step = self.sim.steps
+
+    def push(self) -> None:
+        if self.sim is None or self.is_editing:
+            return
+        self.hub.set_state({**self.sim.view_state(), "session": self.session_view()})
+
+    def session_view(self) -> dict[str, Any]:
+        assert self.sim is not None and self.mission is not None
+        mission = self.mission
+        return {
+            "id": self.session_id,
+            "name": mission.name,
+            "status": "editing" if self.is_editing else "paused" if self.paused else "running",
+            "is_replaying": self.is_replaying,
+            "step": self.sim.steps,
+            "sim_time": self.sim.sim_time,
+            "end_step": max(mission.end_step, self.sim.steps),
+            "dt": LiveSim.DT,
+            "speed": self.speed,
+            "checkpoints": [vars(c) for c in mission.checkpoints],
+            "commands": [
+                {**vars(c), "is_applied": i < self.cursor} for i, c in enumerate(mission.commands)
+            ],
+            "saved_file": self.saved_file,
+            "is_dirty": self.is_dirty,
+            "notice": self.notice,
+            "config": {
+                "agents": mission.config.agents,
+                "embodiment": mission.config.embodiment,
+                "seed": mission.config.seed,
+            },
+        }
+
+    # -- recording --------------------------------------------------------------
+    def _branch(self) -> str | None:
+        """Drop the recording after the current step (a new command changes the future)."""
+        assert self.sim is not None and self.mission is not None
+        mission, step = self.mission, self.sim.steps
+        if not self.is_replaying:
+            return None
+        dropped = len(mission.commands) - self.cursor
+        kept = [c for c in mission.checkpoints if c.step <= step]
+        dropped_cp = len(mission.checkpoints) - len(kept)
+        mission.commands = mission.commands[: self.cursor]
+        mission.checkpoints = kept
+        mission.end_step = step
+        # Keyframes at `step` hold the state before this step's commands: still valid.
+        self._keyframes = {k: v for k, v in self._keyframes.items() if k <= step}
+        self.is_dirty = True
+        self.notice = (
+            f"Recording branched at step {step}: dropped {dropped} later command(s) "
+            f"and {dropped_cp} later checkpoint(s)."
+        )
+        return self.notice
+
+    def _handle_tool_commands(self) -> None:
+        for command in self.hub.drain_commands():
+            if self.sim is None or self.mission is None:
+                command.resolve(False, "No session is running.")
+                continue
+            try:
+                outcome = self.sim.apply_detailed(command.name, command.args)
+            except ValueError as exc:
+                command.resolve(False, str(exc))
+                continue
+            branched = self._branch()
+            self.mission.commands.insert(
+                self.cursor,
+                RecordedCommand(step=self.sim.steps, name=command.name, args=dict(command.args)),
+            )
+            self.cursor += 1
+            self.is_dirty = True
+            detail = outcome["detail"] + (f" ({branched})" if branched else "")
+            command.resolve(
+                True,
+                detail,
+                task_id=outcome.get("task_id"),
+                agent_ids=outcome.get("agent_ids", []),
+            )
+
+    # -- mission controls --------------------------------------------------------
+    def _handle_controls(self) -> None:
+        for control in self.hub.drain_controls():
+            handler = getattr(self, f"_control_{control.name}", None)
+            if handler is None:
+                control.resolve(False, f"unknown mission action '{control.name}'")
+                continue
+            if self.is_editing and control.name not in ("cancel_edit", "new_session"):
+                control.resolve(False, "Finish or cancel the map editor first.")
+                continue
+            if self.sim is None and control.name not in ("new_session", "load"):
+                control.resolve(False, "No session is running.")
+                continue
+            try:
+                detail, meta = handler(control.args)
+            except ValueError as exc:
+                control.resolve(False, str(exc))
+                continue
+            control.resolve(True, detail, **meta)
+            self.push()
+
+    def _control_pause(self, args: dict) -> tuple[str, dict]:
+        self.paused = True
+        return f"paused at step {self.sim.steps}", {}  # type: ignore[union-attr]
+
+    def _control_resume(self, args: dict) -> tuple[str, dict]:
+        self.paused = False
+        return "running", {}
+
+    def _control_speed(self, args: dict) -> tuple[str, dict]:
+        try:
+            speed = float(args.get("speed", 1.0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("speed must be a number") from exc
+        if speed not in self.SPEEDS:
+            raise ValueError(f"speed must be one of {', '.join(f'{s:g}' for s in self.SPEEDS)}")
+        self.speed = speed
+        return f"speed {speed:g}x", {}
+
+    def _control_goto(self, args: dict) -> tuple[str, dict]:
+        assert self.sim is not None and self.mission is not None
+        try:
+            target = int(args.get("step", 0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("step must be an integer") from exc
+        end = max(self.mission.end_step, self.sim.steps)
+        target = max(0, min(target, end))
+        t0 = time.perf_counter()
+        sim = self.sim
+        start_step = sim.steps if sim.steps <= target else -1
+        best = max((k for k in self._keyframes if k <= target), default=-1)
+        if best > start_step:
+            snapshot, cursor = self._keyframes[best]
+            sim, self.cursor = copy.deepcopy(snapshot), cursor
+        elif start_step < 0:
+            sim = build_session(self.mission.config)
+            self.cursor = 0
+        while sim.steps < target:
+            self._step(sim)
+        self.sim = sim
+        self.hub.task_history = sim.history
+        self.paused = True
+        took = time.perf_counter() - t0
+        return f"at step {target} (re-simulated in {took:.2f} s)", {"step": target}
+
+    def _control_checkpoint(self, args: dict) -> tuple[str, dict]:
+        assert self.sim is not None and self.mission is not None
+        step = self.sim.steps
+        label = str(args.get("label") or "").strip() or f"Step {step}"
+        next_id = max((c.id for c in self.mission.checkpoints), default=0) + 1
+        checkpoint = Checkpoint(id=next_id, step=step, sim_time=self.sim.sim_time, label=label)
+        self.mission.checkpoints.append(checkpoint)
+        self.mission.checkpoints.sort(key=lambda c: (c.step, c.id))
+        self.is_dirty = True
+        return f"checkpoint '{label}' at step {step}", {"checkpoint": vars(checkpoint)}
+
+    def _control_delete_checkpoint(self, args: dict) -> tuple[str, dict]:
+        assert self.mission is not None
+        before = len(self.mission.checkpoints)
+        self.mission.checkpoints = [c for c in self.mission.checkpoints if c.id != args.get("id")]
+        if len(self.mission.checkpoints) == before:
+            raise ValueError(f"no checkpoint with id {args.get('id')!r}")
+        self.is_dirty = True
+        return "checkpoint deleted", {}
+
+    def _control_rename(self, args: dict) -> tuple[str, dict]:
+        assert self.mission is not None
+        name = str(args.get("name") or "").strip()
+        if not name:
+            raise ValueError("name must not be empty")
+        self.mission.name = name[:80]
+        self.is_dirty = True
+        return f"renamed to '{self.mission.name}'", {}
+
+    def _control_save(self, args: dict) -> tuple[str, dict]:
+        assert self.sim is not None and self.mission is not None
+        name = str(args.get("name") or "").strip()
+        if name:
+            self.mission.name = name[:80]
+        self.mission.end_step = max(self.mission.end_step, self.sim.steps)
+        try:
+            path = self.mission.save(self.mission_dir)
+        except OSError as exc:
+            raise ValueError(f"could not save mission: {exc}") from exc
+        self.saved_file = path.name
+        self.is_dirty = False
+        return f"saved to {path}", {"file": path.name}
+
+    def _control_load(self, args: dict) -> tuple[str, dict]:
+        if isinstance(args.get("mission"), dict):  # uploaded from the browser
+            mission = Mission.from_dict(args["mission"])
+            self.start(mission.config, mission=mission, paused=True)
+            self.is_dirty = True
+            return f"loaded '{mission.name}'", {}
+        path = resolve_mission_file(self.mission_dir, str(args.get("file") or ""))
+        self.load_file(path, paused=True)
+        assert self.mission is not None
+        return f"loaded '{self.mission.name}' ({path.name})", {}
+
+    def _control_new_session(self, args: dict) -> tuple[str, dict]:
+        current = self.mission.config if self.mission is not None else None
+        try:
+            agents = int(args.get("agents", current.agents if current else 4))
+            seed = int(args.get("seed", current.seed if current else 42))
+            obstacles = int(args.get("random_obstacles", 0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("agents, seed, and random_obstacles must be integers") from exc
+        embodiment = str(args.get("embodiment", current.embodiment if current else "point"))
+        if embodiment not in EMBODIMENT_FACTORIES:
+            raise ValueError(f"unknown embodiment '{embodiment}'")
+        if not 1 <= agents <= MAX_AGENTS:
+            raise ValueError(f"agents must be between 1 and {MAX_AGENTS}")
+        if not 0 <= obstacles <= MAX_RANDOM_OBSTACLES:
+            raise ValueError(f"random_obstacles must be between 0 and {MAX_RANDOM_OBSTACLES}")
+        source = str(args.get("map", "current"))
+        if source not in ("current", "blank", "draw"):
+            raise ValueError("map must be 'current', 'blank', or 'draw'")
+
+        base = world_from_dict(current.world) if current else make_empty_world(12.0, 8.0, 0.25)
+        world = (
+            base
+            if source == "current"
+            else make_empty_world(base.width, base.height, base.resolution)
+        )
+        if obstacles:
+            add_random_obstacles(world, n=obstacles, seed=seed)
+        options = {
+            "agents": agents,
+            "seed": seed,
+            "embodiment": embodiment,
+            "name": str(args.get("name") or "").strip() or None,
+            "goal_tol": current.goal_tol if current else 0.15,
+            "collision_mode": current.collision_mode if current else "slide",
+        }
+        if source == "draw":
+            self._pending_new = options
+            self.hub.accepting_commands = False
+            self.hub.begin_edit(world, cancellable=True)
+            return "map editor open: draw the map, then press Start run", {}
+        self._start_new(world, options)
+        assert self.mission is not None
+        return f"started '{self.mission.name}'", {}
+
+    def _start_new(self, world: GridWorld, options: dict[str, Any]) -> None:
+        config = SessionConfig(
+            world=world_to_dict(world),
+            agents=options["agents"],
+            embodiment=options["embodiment"],
+            seed=options["seed"],
+            goal_tol=options["goal_tol"],
+            collision_mode=options["collision_mode"],
+        )
+        self.start(config, name=options["name"])
+
+    def _finish_new_session(self, world: GridWorld) -> None:
+        options, self._pending_new = self._pending_new, None
+        assert options is not None
+        try:
+            self._start_new(world, options)
+        except ValueError as exc:
+            self.hub.accepting_commands = self.sim is not None
+            self.notice = f"New session failed: {exc}"
+            self.push()
+
+    def _control_cancel_edit(self, args: dict) -> tuple[str, dict]:
+        if not self.is_editing:
+            raise ValueError("the map editor is not open")
+        self._pending_new = None
+        self.hub.end_edit()
+        self.hub.accepting_commands = self.sim is not None
+        return "map editing cancelled", {}
+
+    def close(self) -> None:
+        self.hub.controls_enabled = False

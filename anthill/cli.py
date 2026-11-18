@@ -97,6 +97,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Run ID written to every log record (default: random).",
     )
+    run_parser.add_argument(
+        "--mission",
+        default=None,
+        metavar="PATH",
+        help="Replay a saved mission (JSON) in the web app; implies --web.",
+    )
+    run_parser.add_argument(
+        "--mission-dir",
+        default="missions",
+        metavar="DIR",
+        help="Folder the mission panel saves to and loads from (default: missions).",
+    )
 
     logs_parser = subparsers.add_parser("logs", help="Inspect LLM call logs (JSONL).")
     logs_sub = logs_parser.add_subparsers(dest="logs_command", required=True)
@@ -136,15 +148,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
         random_obstacles=args.random_obstacles,
         steps=args.steps,
         seed=args.seed,
-        web=args.web or args.draw,
+        web=args.web or args.draw or args.mission is not None,
         web_host=args.host,
         web_port=args.port,
         open_browser=not args.no_browser,
-        realtime=args.realtime or args.web or args.draw,
+        realtime=args.realtime or args.web or args.draw or args.mission is not None,
         llm=args.llm,
         draw=args.draw,
         llm_log=args.llm_log,
         run_id=args.run_id,
+        mission=args.mission,
+        mission_dir=args.mission_dir,
     )
     summary = run_swarm(cfg, world=world)
     print(

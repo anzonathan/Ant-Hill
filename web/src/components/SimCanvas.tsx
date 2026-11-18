@@ -98,7 +98,11 @@ function draw(
   // Goals
   for (const t of state.tasks) {
     ctx.strokeStyle =
-      t.status === 'completed' ? pal.completed : t.status === 'failed' ? pal.failed : pal.pending;
+      t.status === 'completed'
+        ? pal.completed
+        : t.status === 'failed' || t.status === 'cancelled'
+          ? pal.failed
+          : pal.pending;
     ctx.lineWidth = 2;
     const s = 6;
     ctx.beginPath();
@@ -123,6 +127,18 @@ function draw(
   }
   ctx.setLineDash([]);
   ctx.globalAlpha = 1;
+
+  // Driven trajectories (task replay)
+  ctx.lineWidth = 2.5;
+  ctx.lineJoin = 'round';
+  for (const [name, trail] of Object.entries(state.trails ?? {})) {
+    if (!trail || trail.length < 2) continue;
+    ctx.strokeStyle = pal.robots[robotHue(state.robot_index[name] ?? 0)];
+    ctx.beginPath();
+    ctx.moveTo(px(trail[0][0]), py(trail[0][1]));
+    for (let i = 1; i < trail.length; i++) ctx.lineTo(px(trail[i][0]), py(trail[i][1]));
+    ctx.stroke();
+  }
 
   // Robots
   ctx.font = `11px ${pal.font}`;

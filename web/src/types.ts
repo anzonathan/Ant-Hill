@@ -44,6 +44,74 @@ export type SimState = {
   robot_index: Record<string, number>;
   tasks: TaskView[];
   paths: Record<string, [number, number][]>;
+  /** Driven trajectories, drawn solid (task replay). */
+  trails?: Record<string, [number, number][]>;
+  /** Map editor opened from the mission panel (can be cancelled). */
+  cancellable?: boolean;
+  /** The current mission session (web app runs only). */
+  session?: SessionView;
+};
+
+export type Checkpoint = {id: number; step: number; sim_time: number; label: string};
+
+export type RecordedCommand = {
+  step: number;
+  name: string;
+  args: Record<string, unknown>;
+  source: string;
+  is_applied: boolean;
+};
+
+/** Mission state pushed with every frame (anthill/session.py MissionRunner.session_view). */
+export type SessionView = {
+  id: number;
+  name: string;
+  status: 'running' | 'paused' | 'editing';
+  /** Behind the end of the recording: running replays recorded commands. */
+  is_replaying: boolean;
+  step: number;
+  sim_time: number;
+  end_step: number;
+  dt: number;
+  speed: number;
+  checkpoints: Checkpoint[];
+  commands: RecordedCommand[];
+  saved_file: string | null;
+  is_dirty: boolean;
+  notice: string | null;
+  config: {agents: number; embodiment: string; seed: number};
+};
+
+export type MissionSummary = {
+  file: string;
+  name: string;
+  saved_at: string | null;
+  agents: number;
+  embodiment: string;
+  seed: number;
+  end_step: number;
+  commands: number;
+  checkpoints: number;
+};
+
+export type TaskEventView = {status: TaskStatus | 'cancelled'; step: number; t: number; detail: string};
+
+export type TaskSummary = {
+  id: string;
+  robot: string;
+  kind: 'task' | 'command';
+  goal: [number, number];
+  status: TaskStatus | 'cancelled';
+  start_t: number;
+  end_t: number | null;
+  events: TaskEventView[];
+  sample_count: number;
+};
+
+export type TaskDetail = TaskSummary & {
+  path: [number, number][];
+  /** [t, x, y, theta] */
+  samples: [number, number, number, number][];
 };
 
 export type WorldMap = {

@@ -142,9 +142,18 @@ frontend (`web/` -> `anthill/web_dist/`) on `http://127.0.0.1:8000/`.
   until the browser posts the map to `POST /api/world`. The server validates and clips it.
 - `POST /api/chat/stream` runs `anthill.chat.OperatorAgent`. The LLM's tool calls
   (`move_robot`, `stop_robot`) are validated against their schema, then queued on
-  `SimHub`. The run loop (`anthill.run._LiveSim`) validates each call against the world,
+  `SimHub`. The session loop (`anthill.session.LiveSim`) validates each call against the world,
   applies it between steps, and returns the result. Reasoning, reply text, and tool
   progress stream to the browser as server-sent events.
+- `anthill.task_history.TaskHistory` records each task's status changes (with reasons)
+  and its robot's trajectory at 10 Hz. `GET /api/tasks` and `GET /api/tasks/{id}` serve
+  it for the per-task replay in the UI.
+- `anthill.session.MissionRunner` drives the web app's session. Each frame it handles
+  mission controls (`POST /api/session/{action}`), records chat tool calls with their
+  step, replays recorded commands, keeps a keyframe (a deep copy of `LiveSim`) every 250
+  steps, and pushes the state with a `session` field. `anthill.mission` defines the
+  mission file (setup, commands, checkpoints). Replay relies on the simulation being
+  deterministic for a given setup and seed.
 - `anthill.llm_log.LLMCallLog` writes one JSONL record per LLM call and per tool call.
   Summarize or sample a log with `anthill logs`.
 - The web app stays up after the run until Ctrl+C (`RunConfig.web_hold`, default `True`),

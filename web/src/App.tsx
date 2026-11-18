@@ -1,7 +1,7 @@
 // Anthill web app: live sim2d view, browser map editor, replay, and LLM chat.
 // Frame scaffolded from the Astryx `ide` template (resizable start/end panels).
 
-import {useEffect} from 'react';
+import {useEffect, useState} from 'react';
 
 import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
@@ -17,6 +17,7 @@ import {
 } from '@astryxdesign/core/Layout';
 import {ResizeHandle, useResizable} from '@astryxdesign/core/Resizable';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
+import {Tab, TabList} from '@astryxdesign/core/TabList';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {
   ChatBubbleLeftRightIcon,
@@ -24,13 +25,17 @@ import {
   AdjustmentsHorizontalIcon,
 } from '@heroicons/react/24/outline';
 
-import {useLlmStatus, useSimState} from './api';
+import {useLlmStatus, useSimState, useTasks} from './api';
 import {ChatPanel} from './components/ChatPanel';
 import {EditorPanel} from './components/EditorPanel';
+import {MissionPanel} from './components/MissionPanel';
 import {RunPanel} from './components/RunPanel';
+import {TaskReplayPanel} from './components/TaskPanels';
 import {SimCanvas} from './components/SimCanvas';
 import {useEditor, worldAsState} from './editor';
 import {useReplay} from './replay';
+import {useTaskReplay} from './taskReplay';
+import {statusLabel} from './taskStatus';
 
 export default function App() {
   const {state: live, isConnected} = useSimState();
@@ -38,6 +43,18 @@ export default function App() {
   const editor = useEditor(live);
   const replay = useReplay(live);
   const isEditing = editor.world !== null;
+  const taskHistory = useTasks(!isEditing && live !== null);
+  const [selectedTask, setSelectedTask] = useState<string | null>(null);
+  const [sideTab, setSideTab] = useState('run');
+  // A new session (or a jump back in time) replaces the tasks: close any task replay.
+  const sessionKey = live?.session ? `${live.session.id}` : null;
+  const [seenSession, setSeenSession] = useState(sessionKey);
+  if (sessionKey !== seenSession) {
+    setSeenSession(sessionKey);
+    setSelectedTask(null);
+  }
+  const taskReplay = useTaskReplay(isEditing ? null : selectedTask);
+  const isTaskReplay = !isEditing && selectedTask !== null;
   const isMobile = useMediaQuery('(max-width: 768px)');
 
   const startPanel = useResizable({
@@ -72,13 +89,20 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [isEditing, editor]);
 
-  const shown = editor.world ? worldAsState(editor.world) : replay.current;
+  const taskFrame = isTaskReplay && live ? taskReplay.frame(live) : null;
+  const shown = editor.world
+    ? worldAsState(editor.world)
+    : isTaskReplay
+      ? (taskFrame ?? live)
+      : replay.current;
   const tasks = shown?.tasks ?? [];
   const done = tasks.filter(t => t.status === 'completed').length;
   const statusText = isEditing
     ? 'Map editor: draw obstacles, then press Start run'
-    : shown
-      ? `Step ${shown.step} · ${done}/${tasks.length} tasks complete${replay.isActive ? ' · replay' : ''}`
+    : isTaskReplay
+      ? `Task replay: ${selectedTask} · ${statusLabel(taskReplay.status)} · t = ${taskReplay.t.toFixed(1)} s`
+      : shown
+      ? `${live?.session ? `${live.session.name} · ` : ''}Step ${shown.step} · ${done}/${tasks.length} tasks complete${replay.isActive ? ' · replay' : ''}${live?.session?.status === 'paused' ? ' · paused' : ''}`
       : 'Waiting for simulation…';
 
   const header = (
@@ -127,9 +151,34 @@ export default function App() {
   );
 
   const controls = isEditing ? (
-    <EditorPanel editor={editor} />
+    <EditorPanel editor={editor} isCancellable={live?.cancellable === true} />
+  ) : isTaskReplay ? (
+    <TaskReplayPanel
+      replay={taskReplay}
+      taskId={selectedTask}
+      onClose={() => setSelectedTask(null)}
+    />
   ) : (
-    <RunPanel state={replay.current} replay={replay} />
+    <Stack direction="vertical" height="100%">
+      <Stack direction="vertical" paddingInline={4} paddingBlockStart={2}>
+        <TabList value={sideTab} onChange={setSideTab} layout="fill" hasDivider>
+          <Tab value="run" label="Run" />
+          <Tab value="mission" label="Mission" />
+        </TabList>
+      </Stack>
+      <StackItem size="fill">
+        {sideTab === 'mission' ? (
+          <MissionPanel session={live?.session ?? null} />
+        ) : (
+          <RunPanel
+            state={replay.current}
+            replay={replay}
+            tasks={taskHistory}
+            onSelectTask={id => setSelectedTask(id)}
+          />
+        )}
+      </StackItem>
+    </Stack>
   );
 
   const stage = (
@@ -138,7 +187,13 @@ export default function App() {
         <SimCanvas
           state={shown}
           editor={isEditing ? editor : null}
-          label={isEditing ? 'Map editor canvas' : 'Live simulation view'}
+          label={
+            isEditing
+              ? 'Map editor canvas'
+              : isTaskReplay
+                ? `Replay of task ${selectedTask}`
+                : 'Live simulation view'
+          }
         />
       ) : (
         <Stack height="100%" align="center" justify="center">

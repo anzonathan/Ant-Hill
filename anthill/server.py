@@ -6,10 +6,17 @@ The React frontend lives in `web/` and is built into `anthill/web_dist/`
     GET  /api/health      liveness probe
     GET  /api/state       latest simulation (or map-editor) snapshot
     GET  /api/llm-status  whether LLM chat is configured and reachable
+    GET  /api/tasks       every task with its status-change timeline
+    GET  /api/tasks/{id}  one task's timeline, planned path, and robot trajectory
     POST /api/chat        {"message": str} -> {"response": str}
     POST /api/chat/stream {"message": str, "history": [...]} -> text/event-stream of
                           reasoning / content / tool events (see anthill.chat)
     POST /api/world       {"world": {...}} submits the map drawn in the editor
+    POST /api/session/{action}  mission controls (pause, resume, speed, goto,
+                          checkpoint, delete_checkpoint, rename, save, load,
+                          new_session, cancel_edit); see anthill.session.MissionRunner
+    GET  /api/missions    saved missions in the mission folder
+    GET  /api/missions/{file}  one saved mission file (download)
     WS   /api/ws          pushes every new snapshot as JSON
 
 `SimHub` holds the shared state; it is thread-safe so the simulation loop can run in
@@ -33,6 +40,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from anthill.mission import DEFAULT_MISSION_DIR, list_missions, resolve_mission_file
+from anthill.task_history import TaskHistory
 from anthill.worlds.builder import world_from_dict, world_to_dict
 from anthill.worlds.grid import GridWorld, RectObstacle
 
@@ -53,10 +62,11 @@ pnpm -C web build</pre>
 """
 
 
-def build_edit_state(world: GridWorld) -> dict[str, Any]:
+def build_edit_state(world: GridWorld, cancellable: bool = False) -> dict[str, Any]:
     """Serialize `world` for the browser map editor (no robots, tasks, or paths)."""
     return {
         "mode": "edit",
+        "cancellable": cancellable,
         "step": 0,
         "sim_time": 0.0,
         **world_to_dict(world),
@@ -145,6 +155,12 @@ class SimHub:
         self._world_ready = threading.Event()
         self._commands: queue.Queue[SimCommand] = queue.Queue()
         self.accepting_commands = False
+        # Mission controls (pause, go to step, save, ...) handled by a MissionRunner.
+        self._controls: queue.Queue[SimCommand] = queue.Queue()
+        self.controls_enabled = False
+        self.mission_dir = Path(DEFAULT_MISSION_DIR)
+        # Set by the run loop; serves per-task replay data.
+        self.task_history: TaskHistory | None = None
 
     # -- state ---------------------------------------------------------------
     def set_state(self, state: dict[str, Any]) -> None:
@@ -161,11 +177,25 @@ class SimHub:
     def edit_pending(self) -> bool:
         return self._edit_pending
 
-    def begin_edit(self, world: GridWorld) -> None:
+    def begin_edit(self, world: GridWorld, cancellable: bool = False) -> None:
         self._world_ready.clear()
         self._edited_world = None
         self._edit_pending = True
-        self.set_state(build_edit_state(world))
+        self.set_state(build_edit_state(world, cancellable=cancellable))
+
+    def end_edit(self) -> None:
+        """Close the map editor without a submitted world."""
+        self._edit_pending = False
+        self._world_ready.clear()
+        self._edited_world = None
+
+    def take_world(self) -> GridWorld | None:
+        """The submitted world, once (non-blocking); None while the user is still editing."""
+        if not self._world_ready.is_set():
+            return None
+        self._world_ready.clear()
+        world, self._edited_world = self._edited_world, None
+        return world
 
     def submit_world(self, world: GridWorld) -> None:
         self._edited_world = world
@@ -208,8 +238,29 @@ class SimHub:
     def stop_accepting(self) -> None:
         """Stop taking commands and fail any still queued."""
         self.accepting_commands = False
-        for command in self.drain_commands():
+        self.controls_enabled = False
+        for command in self.drain_commands() + self.drain_controls():
             command.resolve(False, "The simulation stopped.")
+
+    # -- mission controls ------------------------------------------------------
+    def control(self, name: str, args: dict[str, Any], timeout: float = 120.0) -> dict[str, Any]:
+        """Queue a mission control for the runner and wait for its result."""
+        if not self.controls_enabled:
+            return {"ok": False, "detail": "Mission controls are not available yet."}
+        command = SimCommand(name=name, args=args)
+        self._controls.put(command)
+        if not command.done.wait(timeout):
+            return {"ok": False, "detail": "The simulation did not respond in time."}
+        assert command.result is not None
+        return command.result
+
+    def drain_controls(self) -> list[SimCommand]:
+        pending: list[SimCommand] = []
+        while True:
+            try:
+                pending.append(self._controls.get_nowait())
+            except queue.Empty:
+                return pending
 
     def llm_status(self) -> dict[str, Any]:
         return {
@@ -250,6 +301,20 @@ def create_app(hub: SimHub, web_dist: Path | None = None) -> FastAPI:
     @app.get("/api/llm-status")
     def llm_status() -> JSONResponse:
         return JSONResponse(hub.llm_status(), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/tasks")
+    def tasks() -> JSONResponse:
+        history = hub.task_history
+        items = history.summaries() if history is not None else []
+        return JSONResponse({"tasks": items}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/tasks/{task_id}")
+    def task_detail(task_id: str) -> JSONResponse:
+        history = hub.task_history
+        record = history.get(task_id) if history is not None else None
+        if record is None:
+            return JSONResponse({"response": f"unknown task '{task_id}'"}, status_code=404)
+        return JSONResponse(record, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/chat")
     async def chat(req: ChatRequest) -> JSONResponse:
@@ -338,6 +403,28 @@ def create_app(hub: SimHub, web_dist: Path | None = None) -> FastAPI:
         return JSONResponse(
             {"response": "map accepted", "circles": len(world.circles), "rects": len(world.rects)}
         )
+
+    @app.post("/api/session/{action}")
+    async def session_action(action: str, body: dict[str, Any] | None = None) -> JSONResponse:
+        result = await run_in_threadpool(hub.control, action, body or {})
+        ok = bool(result.pop("ok", False))
+        detail = result.pop("detail", "")
+        return JSONResponse({"response": detail, **result}, status_code=200 if ok else 400)
+
+    @app.get("/api/missions")
+    def missions() -> JSONResponse:
+        return JSONResponse(
+            {"missions": list_missions(hub.mission_dir), "folder": str(hub.mission_dir)},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/missions/{file}")
+    def mission_file(file: str) -> Any:
+        try:
+            path = resolve_mission_file(hub.mission_dir, file)
+        except ValueError as exc:
+            return JSONResponse({"response": str(exc)}, status_code=404)
+        return FileResponse(path, media_type="application/json", filename=path.name)
 
     @app.websocket("/api/ws")
     async def ws(socket: WebSocket) -> None:

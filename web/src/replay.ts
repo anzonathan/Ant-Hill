@@ -37,7 +37,10 @@ export function useReplay(live: SimState | null): Replay {
       setFrames(prev => {
         const last = prev.at(-1);
         if (last && last.step === live.step) return prev;
-        const base = last && live.step < last.step ? [] : prev; // a new run started
+        // A new session, or a jump back in time: start a fresh recording.
+        const isNewTimeline =
+          last && (live.step < last.step || last.session?.id !== live.session?.id);
+        const base = isNewTimeline ? [] : prev;
         const next = [...base, live];
         return next.length > MAX_FRAMES ? next.slice(next.length - MAX_FRAMES) : next;
       });

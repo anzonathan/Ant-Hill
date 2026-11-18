@@ -237,3 +237,40 @@ def test_commands_rejected_when_sim_not_running() -> None:
     hub = SimHub()
     result = hub.execute("move_robot", {"robot": "ant_0", "x": 1, "y": 1})
     assert result["ok"] is False and "not running" in result["detail"]
+
+
+def test_task_history_records_states_and_trajectory() -> None:
+    sim = _live_sim()
+    sim.apply("move_robot", {"robot": "ant_0", "x": 7.0, "y": 1.0})
+    for _ in range(20):
+        sim.tick(None, None, realtime=False)
+    # Re-tasking the robot cancels cmd_1.
+    sim.apply("move_robot", {"robot": "ant_0", "x": 2.0, "y": 1.0})
+    for _ in range(3000):
+        sim.tick(None, None, realtime=False)
+        if sim.tasks[-1].status.value != "in_progress":
+            break
+    sim.apply("move_robot", {"robot": "ant_1", "x": 2.0, "y": 5.5})
+    sim.apply("stop_robot", {"robot": "ant_1"})
+
+    by_id = {t["id"]: t for t in sim.history.summaries()}
+    assert [e["status"] for e in by_id["cmd_1"]["events"]] == ["in_progress", "cancelled"]
+    assert by_id["cmd_1"]["events"][-1]["detail"] == "replaced by cmd_2"
+    assert [e["status"] for e in by_id["cmd_2"]["events"]] == ["in_progress", "completed"]
+    assert by_id["cmd_2"]["end_t"] > by_id["cmd_2"]["start_t"]
+    assert by_id["cmd_3"]["status"] == "cancelled"
+    assert by_id["cmd_3"]["events"][-1]["detail"] == "stopped by stop_robot"
+
+    hub = SimHub()
+    hub.task_history = sim.history
+    client = TestClient(create_app(hub))
+    listing = client.get("/api/tasks").json()["tasks"]
+    assert {t["id"] for t in listing} == {"cmd_1", "cmd_2", "cmd_3"}
+    detail = client.get("/api/tasks/cmd_2").json()
+    samples = detail["samples"]
+    assert len(samples) >= 5
+    assert [s[0] for s in samples] == sorted(s[0] for s in samples)  # time-ordered
+    last = samples[-1]
+    assert abs(last[1] - 2.0) < 0.3 and abs(last[2] - 1.0) < 0.3
+    assert detail["path"][-1] == [2.0, 1.0]
+    assert client.get("/api/tasks/nope").status_code == 404

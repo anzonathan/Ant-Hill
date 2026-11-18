@@ -16,12 +16,17 @@ import {
   TrashIcon,
 } from '@heroicons/react/24/outline';
 
+import {sessionAction} from '../api';
 import type {Editor, EditTool} from '../editor';
 import {parseMapFile} from '../editor';
 
-type Props = {editor: Editor};
+type Props = {
+  editor: Editor;
+  /** Opened from the mission panel's New session: offer Cancel. */
+  isCancellable?: boolean;
+};
 
-export function EditorPanel({editor}: Props) {
+export function EditorPanel({editor, isCancellable = false}: Props) {
   const [hint, setHint] = useState<{text: string; isError: boolean} | null>(null);
   const world = editor.world;
   if (!world) return null;
@@ -164,6 +169,20 @@ export function EditorPanel({editor}: Props) {
           </Stack>
         )}
         <Button label="Start run" variant="primary" width="100%" clickAction={start} />
+        {isCancellable && (
+          <Button
+            label="Cancel new session"
+            variant="ghost"
+            width="100%"
+            clickAction={async () => {
+              try {
+                await sessionAction('cancel_edit');
+              } catch (err) {
+                setHint({text: `Cancel failed: ${(err as Error).message}`, isError: true});
+              }
+            }}
+          />
+        )}
       </Stack>
     </Stack>
   );

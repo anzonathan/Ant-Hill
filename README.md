@@ -42,7 +42,8 @@ pnpm -C web dev                                # terminal 2, open the printed UR
 ```
 
 API: `GET /api/state`, `WS /api/ws` (live state push), `POST /api/world` (map editor),
-`POST /api/chat/stream` (streamed operator chat), `POST /api/chat`, `GET /api/llm-status`, `GET /api/health`. Interactive docs are at `/api/docs`.
+`POST /api/chat/stream` (streamed operator chat), `GET /api/tasks[/{id}]` (task replay),
+`POST /api/chat`, `GET /api/llm-status`, `GET /api/health`. Interactive docs are at `/api/docs`.
 Frontend conventions (template-first, no raw `<div>`, tokens over hex) are in
 `web/AGENTS.md`. Check them with `pnpm -C web doctor`.
 
@@ -80,6 +81,9 @@ uv run anthill run --agents 6 --random-obstacles 8 --web
 # Expose the web app on your LAN without opening a browser
 uv run anthill run --web --host 0.0.0.0 --port 8000 --no-browser
 
+# Replay a saved mission in the web app (see "Missions" below)
+uv run anthill run --mission missions/my-mission.json
+
 # Benchmark every planner x Queen combination
 uv run anthill bench --csv results.csv
 ```
@@ -99,6 +103,58 @@ Map editor (`--draw`, implies `--web`): pick **Wall** (drag a rectangle), **Obst
 **Save map** downloads JSON you can reuse with `--obstacle-file`, and the **Load map**
 file picker opens one. **Start run** sends the map to the simulator and begins the run.
 `--random-obstacles` and `--obstacle-file` seed the editor with a starting map.
+
+## Task Replay
+
+The **Tasks** list in the left panel shows every task: the initial goals (`task_N`) and the
+chat commands (`cmd_N`), each with its current state. Pick one to replay only that robot's
+movement for that task. The map shows the path it drove (solid), its planned A* path
+(dashed), and the goal, colored by the task's state at that moment.
+
+- Play, pause, and step through the recorded samples (10 Hz); change speed (0.5×–4×).
+- **Previous / next state change** jumps between the moments the task changed state:
+  `in progress` → `completed`, `failed` (timed out or blocked), or `cancelled`
+  (re-tasked by a newer command, or stopped by `stop_robot`). Each state change in the
+  **State changes** list is clickable and gives its time, step, and reason.
+- A task that is still running keeps updating while you watch it.
+
+The history lives on the server (`anthill/task_history.py`), so you can replay any task
+from the whole session, not just what the browser recorded. It is served at
+`GET /api/tasks` and `GET /api/tasks/{id}`.
+
+## Missions
+
+The **Mission** tab in the web app's left panel records the session as a mission that
+you can rewind, replay, branch, and save.
+
+- **Timeline.** Drag the timeline or use the buttons to go to the start, the end of the
+  recording, or the previous / next checkpoint. Jumping pauses the simulation at that
+  step. Press **Run** to replay from there: the recorded chat commands are applied again
+  at the steps they were first given. **Pause** and the speed buttons (0.25×–8×) work
+  at any time.
+- **Checkpoints.** **Mark** saves the current step under a name. Checkpoints show as
+  marks on the timeline, and each one has buttons to go to it or delete it.
+- **Recorded commands.** Every chat tool call that changed the simulation is listed with
+  its step. Click one to go to that moment.
+- **Branching.** If you give a new chat command while you are behind the end of the
+  recording, the recording continues from there with your new command. Any commands and
+  checkpoints that came after that point are dropped, and the panel says how many.
+- **Save and open.** **Save mission** writes `missions/<name>.json`; change the folder
+  with `--mission-dir`. Saved missions are listed below the button: click one to open it,
+  paused at step 0. **Download** gives you the file, and the file picker opens a mission
+  file from anywhere. `anthill run --mission FILE` starts the web app by replaying a
+  mission.
+- **New session.** Choose the robot count, seed, robot type, map (keep the current map,
+  start blank, or draw a new one in the map editor), and how many random obstacles to
+  add. Then start it. The current session is replaced; if it has unsaved changes, you
+  are asked to confirm first.
+
+A mission file holds no frames. It stores the setup (map, robot count, robot type, seed),
+the recorded commands with their steps, and the checkpoints. The simulation is
+deterministic, so replaying the commands reproduces the run exactly. To jump to a step,
+the server re-simulates from the nearest keyframe, a copy of the session it keeps every
+250 steps, so a jump takes well under a second. The format is described in
+`anthill/mission.py`; the runner is `anthill/session.py`.
 
 ## LLM Operator Chat
 

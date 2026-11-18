@@ -18,7 +18,8 @@ import {
 
 import {robotHue} from '../palette';
 import type {Replay} from '../replay';
-import type {SimState} from '../types';
+import type {SimState, TaskSummary} from '../types';
+import {TaskList} from './TaskPanels';
 
 function DotGlyph(props: SVGProps<SVGSVGElement>) {
   return (
@@ -33,9 +34,11 @@ const SPEEDS = ['0.5', '1', '2', '4'];
 type Props = {
   state: SimState | null;
   replay: Replay;
+  tasks: TaskSummary[];
+  onSelectTask: (id: string) => void;
 };
 
-export function RunPanel({state, replay}: Props) {
+export function RunPanel({state, replay, tasks: taskHistory, onSelectTask}: Props) {
   const tasks = state?.tasks ?? [];
   const done = tasks.filter(t => t.status === 'completed').length;
   const lastFrame = Math.max(0, replay.frameCount - 1);
@@ -134,6 +137,12 @@ export function RunPanel({state, replay}: Props) {
             ? `Replaying frame ${replay.index + 1}${replay.isPlaying ? ' (playing)' : ''}`
             : `Recording live frames (${replay.frameCount} captured)`}
         </Text>
+      </Stack>
+
+      <Stack direction="vertical" gap={2}>
+        <Heading level={3}>Tasks</Heading>
+        <Text type="supporting">Pick a task to replay its movement and state changes.</Text>
+        <TaskList tasks={taskHistory} onSelect={onSelectTask} />
       </Stack>
 
       <Stack direction="vertical" gap={2}>

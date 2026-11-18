@@ -1,6 +1,13 @@
 import {useEffect, useState} from 'react';
 
-import type {LlmStatus, SimState, WorldMap} from './types';
+import type {
+  LlmStatus,
+  MissionSummary,
+  SimState,
+  TaskDetail,
+  TaskSummary,
+  WorldMap,
+} from './types';
 
 type ApiReply = {response?: string; [key: string]: unknown};
 
@@ -162,4 +169,75 @@ export function useLlmStatus(): LlmStatus | null {
     };
   }, []);
   return status;
+}
+
+/** Every task with its state-change timeline; refreshed every second. */
+export function useTasks(isEnabled: boolean): TaskSummary[] {
+  const [tasks, setTasks] = useState<TaskSummary[]>([]);
+  useEffect(() => {
+    if (!isEnabled) return;
+    let isClosed = false;
+    const load = () =>
+      fetch('/api/tasks', {cache: 'no-store'})
+        .then(res => (res.ok ? (res.json() as Promise<{tasks: TaskSummary[]}>) : null))
+        .then(data => {
+          if (!isClosed && data) setTasks(data.tasks);
+        })
+        .catch(() => {});
+    void load();
+    const timer = window.setInterval(load, 1000);
+    return () => {
+      isClosed = true;
+      window.clearInterval(timer);
+    };
+  }, [isEnabled]);
+  return tasks;
+}
+
+export async function fetchTask(id: string): Promise<TaskDetail> {
+  const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`, {cache: 'no-store'});
+  if (!res.ok) throw new Error(`task ${id}: ${res.status}`);
+  return (await res.json()) as TaskDetail;
+}
+
+export type SessionAction =
+  | 'pause'
+  | 'resume'
+  | 'speed'
+  | 'goto'
+  | 'checkpoint'
+  | 'delete_checkpoint'
+  | 'rename'
+  | 'save'
+  | 'load'
+  | 'new_session'
+  | 'cancel_edit';
+
+/** Runs a mission control (see anthill/session.py); rejects with the server's reason. */
+export async function sessionAction(
+  action: SessionAction,
+  body: Record<string, unknown> = {},
+): Promise<ApiReply> {
+  return postJson(`/api/session/${action}`, body);
+}
+
+/** Saved missions; reloads when `refreshKey` changes. */
+export function useMissions(refreshKey: unknown): {missions: MissionSummary[]; folder: string} {
+  const [data, setData] = useState<{missions: MissionSummary[]; folder: string}>({
+    missions: [],
+    folder: '',
+  });
+  useEffect(() => {
+    let isClosed = false;
+    fetch('/api/missions', {cache: 'no-store'})
+      .then(res => (res.ok ? (res.json() as Promise<{missions: MissionSummary[]; folder: string}>) : null))
+      .then(next => {
+        if (!isClosed && next) setData(next);
+      })
+      .catch(() => {});
+    return () => {
+      isClosed = true;
+    };
+  }, [refreshKey]);
+  return data;
 }
