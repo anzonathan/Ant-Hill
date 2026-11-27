@@ -313,26 +313,30 @@ class MuJoCoBackend:
         pnt = np.array([state.pose.x, state.pose.y, robot.embodiment.footprint_radius + 0.02])
         obstacle_groups = np.array([1, 0, 0, 0, 0, 0], dtype=np.uint8)
         ranges = np.full(len(self._ray_angles), self.max_range, dtype=np.float64)
+        # mj_ray writes the hit geom id into this array (required since mujoco 3.x).
+        geomid = np.zeros(1, dtype=np.int32)
+        # Rays start inside the robot, so skip its own geoms: bodyexclude covers the root
+        # body, and hits on child bodies (wheels, arm links) are stepped past below.
+        root_body = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, robot.sanitized)
         for idx, angle in enumerate(self._ray_angles):
             world_angle = state.pose.theta + float(angle)
-            vec = np.array(
-                [
-                    math.cos(world_angle) * self.max_range,
-                    math.sin(world_angle) * self.max_range,
-                    0.0,
-                ]
-            )
-            dist, _ = mujoco.mj_ray(
-                self.model,
-                self.data,
-                pnt,
-                vec,
-                obstacle_groups,
-                1,
-                -1,
-            )
-            if dist >= 0.0:
-                ranges[idx] = min(self.max_range, float(dist))
+            # Unit vector: mj_ray returns distance in multiples of |vec|, so this gives metres.
+            vec = np.array([math.cos(world_angle), math.sin(world_angle), 0.0])
+            travelled = 0.0
+            start = pnt.copy()
+            for _ in range(8):
+                dist = mujoco.mj_ray(
+                    self.model, self.data, start, vec, obstacle_groups, 1, root_body, geomid
+                )
+                if dist < 0.0:
+                    break
+                hit_body = int(self.model.geom_bodyid[geomid[0]])
+                if root_body < 0 or int(self.model.body_rootid[hit_body]) != root_body:
+                    ranges[idx] = min(self.max_range, travelled + float(dist))
+                    break
+                step = float(dist) + 1e-4
+                travelled += step
+                start = start + vec * step
         return Observation(
             ranges=ranges,
             ray_angles=self._ray_angles.copy(),

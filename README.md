@@ -21,6 +21,8 @@ ln -sf "$(uv run python -c 'import sysconfig; print(sysconfig.get_config_var("LI
 # LLM chat (`--web --llm`) and LLMQueen need no extra: `openai` is a core dependency.
 # Default: Ollama at http://localhost:11434 with ibm/granite4:3b (ollama pull ibm/granite4:3b).
 # Override with LLM_PROVIDER / LLM_MODEL / LLM_BASE_URL / LLM_API_KEY.
+# LLM_REASONING_EFFORT=none (default) turns off thinking on Qwen3-style models;
+# set low / medium / high to turn it back on, or default to leave it to the model.
 
 # Run lint, typecheck, and tests
 uv run ruff check .
@@ -50,7 +52,9 @@ pnpm -C web dev                                # terminal 2, open the printed UR
 
 API: `GET /api/state`, `WS /api/ws` (live state push), `POST /api/world` (map editor),
 `POST /api/chat/stream` (streamed operator chat), `GET /api/tasks[/{id}]` (task replay),
-`POST /api/chat`, `GET /api/llm-status`, `GET /api/health`. Interactive docs are at `/api/docs`.
+`POST /api/chat`, `GET /api/llm-status`, `GET /api/llm-models` (models the provider offers),
+`POST /api/llm-model` (switch the chat's model), `GET /api/health`. Interactive docs are at
+`/api/docs`.
 Frontend conventions (template-first, no raw `<div>`, tokens over hex) are in
 `web/AGENTS.md`. Check them with `pnpm -C web doctor`.
 
@@ -169,21 +173,65 @@ the server re-simulates from the nearest keyframe, a copy of the session it keep
 becomes robot actions in four steps:
 
 1. The browser posts it to `POST /api/chat/stream` along with recent chat history.
+   If the message names a robot that is not in the world ("ant 7"), the server answers
+   `No such robot: ant_7. Robots in this world: …` straight away, without calling the LLM.
 2. The server sends it to the LLM together with a compact JSON snapshot of the live sim
-   (world size, obstacles, robot poses, active goals) and two tools:
-   `move_robot(robot, x, y)` and `stop_robot(robot | "all")`. Coordinates are rounded to
-   centimetres and finished goals are left out, so the prompt stays small over a long
-   session. The system prompt asks the model to make all its tool calls in one reply.
-3. Each tool call is checked against the tool schema. Valid calls are queued for the
-   simulation loop, which checks them against the real world: the robot exists, the
-   target is in bounds and clear of obstacles, and an A* path exists. If so, it re-plans
-   that robot's navigation skill. The path routes around the other robots' current
-   positions when it can, and falls back to an obstacle-only path when it cannot.
-4. The result (success, or why it failed) goes back to the model, which confirms or
-   retries. Failures trigger a re-prompt.
+   (world size, `center`, the four named `corners`, obstacles, robot poses, active goals)
+   and two tools: `move_robot(robot, x, y)` and `stop_robot(robot | "all")`. Coordinates
+   are rounded to centimetres and finished goals are left out, so the prompt stays small
+   over a long session. The system prompt asks for brief reasoning, all tool calls in one
+   reply, and no reply text after the tool calls.
+3. Each tool call is checked against the tool schema and against the robots in the
+   snapshot. Valid calls are queued for the simulation loop, which checks them against
+   the real world and re-plans that robot's navigation skill. The path routes around the
+   other robots' current positions when it can, and falls back to an obstacle-only path
+   when it cannot.
+4. When every call succeeds, the turn ends there: the progress lines are written from the
+   simulator's results, not by the model, which saves a whole LLM round. When a call
+   fails, the result goes back to the model for one more try.
 
-The panel streams the model's reasoning (collapsible "Thinking…" block), each robot action,
-and the reply as they happen. The model must support tool calling: `gemma3:1b`
+What the chat shows for a command:
+
+```
+Target: ant_0 → (2, 3)
+Working out path…
+✓ ant_0 heading to (2.00, 3.00) as cmd_1: 4.2 m path, 14 waypoints
+Done: 1 command sent.
+```
+
+Set `OperatorAgent(..., confirm_with_llm=True)` to get the old behaviour back, where the
+model writes the confirmation itself (one extra LLM round per command).
+
+### Guards against model mistakes
+
+Small local models (1–3B) often name robots or points wrongly. These checks are in code,
+so they hold whatever the model does:
+
+| Situation | What happens |
+|---|---|
+| Message names a robot that does not exist | Answered at once with `No such robot`; no LLM call. |
+| Tool call names a robot that does not exist | Not run and **not retried** (a retry invites the model to pick some other robot): `✗ no such robot 'ant_7'`, `Done: 0 commands sent, 1 skipped (no such robot)`. `stop_robot("all")` is allowed. |
+| Target is in a wall or obstacle, or just outside the world, within 1 m of a reachable spot (e.g. a corner `(0, 0)`) | Moved to the nearest reachable spot; the result says so. |
+| Target is farther off (typo, wrong units) | Rejected with `nearest free point is (x, y)`, and the model retries once. |
+| Target is another robot's goal or parking spot | Moved to the nearest free spot at least `2 × footprint + 0.1 m` away, so robots do not jam. |
+| Model writes a move as text instead of calling a tool | Warning: "The model described a robot action but did not call a tool, so nothing moved." |
+| Progress lines in chat history | Removed before history is sent to the model, so it cannot copy them as fake results. |
+
+`docs/research/2026-11-28-llm-operator-latency.md` records the failures that led to each
+check, with the call logs.
+
+### Chat panel
+
+- **Model selector.** The header lists the models the configured provider offers
+  (`GET /v1/models`; for Ollama, every pulled model). Picking one switches the chat from
+  the next message, with no restart. The choice lasts until the server restarts, then
+  `LLM_MODEL` applies again. The list does not show which models support tool calling.
+- **Thinking.** Reasoning streams into a fixed-height box that scrolls by itself and
+  follows new text; scroll up inside it to read, and it stops following until you return
+  to the bottom. With the default `LLM_REASONING_EFFORT=none`, Qwen3-style models skip
+  thinking, so the box usually stays empty.
+
+The panel streams each robot action and the progress lines as they happen. The model must support tool calling: `gemma3:1b`
 does not, and the chat says so. `ibm/granite4:3b`, `granite4:micro`, and `gemma4`
 work (gemma4 also streams its reasoning). After the initial run finishes, the sim keeps
 running so chat commands still move robots until you press Ctrl+C.
@@ -199,12 +247,20 @@ and generates at about 10 tokens/s. Measured on that machine:
 | Before (full-precision snapshot, all goals, one tool call per round) | 279–307 s | 335–552 s |
 | After (compact snapshot, all tool calls in one reply) | 78 s | 116 s |
 
-To go faster, use a smaller tool-capable model (set `LLM_MODEL`), a hosted provider
-(`LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`), or free RAM so Ollama does not swap.
-Smaller candidates: `qwen3:1.7b` (turn its thinking off), `gemma4:e2b`, `qwen2.5:1.5b`,
-`llama3.2:1b`. These have not been benchmarked here. Smaller models are more likely to
-misread robot names and coordinates. Run `anthill logs summary` to compare latency and
-tool-call validity across models.
+Later on the same machine, after ending the confirmation round and turning thinking off
+(details in `docs/research/2026-11-28-llm-operator-latency.md`):
+
+| Model and settings | "All ants should go to the center" |
+|--------------------|-----------------------------------|
+| `qwen3:1.7b`, thinking on (default) | 86–120 s per call, 330–780 output tokens |
+| `qwen3:1.7b`, `reasoning_effort: "none"` | **20 s**, correct point |
+
+To go faster, use a smaller tool-capable model (pick it in the chat header or set
+`LLM_MODEL`), a hosted provider (`LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`), or free
+RAM so Ollama does not swap. Avoid sending a second message while one is running: two
+turns at once share the CPU and each takes about twice as long. Smaller models are more
+likely to misread robot names and coordinates; the guards above catch the common cases.
+Run `anthill logs summary` to compare latency and tool-call validity across models.
 
 ### LLM call log
 
@@ -213,7 +269,7 @@ The default path is `logs/llm/<timestamp>_<run_id>.jsonl`; override it with
 `--llm-log PATH`, and set the run ID with `--run-id`. Each `llm_call` record has:
 
 - run, turn, and call IDs, plus the robots (agent IDs) its tool calls name
-- model, temperature, and seed
+- model, temperature, seed, and `reasoning_effort` (null when the provider rejected it)
 - the full prompt (messages) and the full response, including reasoning
 - the parsed tool calls
 - input/output tokens, from the provider (Ollama and OpenAI report them) or estimated
@@ -222,7 +278,10 @@ The default path is `logs/llm/<timestamp>_<run_id>.jsonl`; override it with
 - whether the call was a re-prompt
 
 Each tool call gets a `tool_result` record: JSON parse result, schema validation result,
-whether it ran, its outcome, and the task ID it created. `LLMQueen` logs its calls too,
+whether it ran, whether it named a robot that does not exist (`unknown_robot`), its
+outcome, and the task ID it created. An `unknown_robot` record marks a message answered
+without an LLM call, and a `fake_action` record marks a reply that described a move
+without calling a tool. `LLMQueen` logs its calls too,
 plus a `queen_plan` record with validation errors and whether it fell back to `MockQueen`.
 
 ```bash

@@ -227,15 +227,42 @@ class LiveSim:
             raise ValueError(f"unknown robot '{robot}'. Robots: {', '.join(self.order)}")
         return self.ants[robot]
 
-    def _nearest_free_hint(self, x: float, y: float) -> str:
-        """'; nearest free point is (x, y)' for a rejected target, so the model can retry."""
+    # A target this close to a valid spot is corrected instead of rejected: "go to the
+    # corner" names (0, 0), which no robot body can reach, and small models rarely
+    # recover from a rejection. Farther targets (typos, wrong units) are still rejected.
+    SNAP_DISTANCE = 1.0
+
+    def _nearest_free(self, x: float, y: float) -> tuple[float, float] | None:
         rows, cols = np.nonzero(~self._occupancy)
         if rows.size == 0:
-            return ""
+            return None
         res = self.world.resolution
         xs, ys = (cols + 0.5) * res, (rows + 0.5) * res
         i = int(np.argmin((xs - x) ** 2 + (ys - y) ** 2))
-        return f"; nearest free point is ({xs[i]:.2f}, {ys[i]:.2f})"
+        return float(xs[i]), float(ys[i])
+
+    def _reachable_target(self, x: float, y: float) -> tuple[float, float, str]:
+        """Return a reachable (x, y) and a note on why it differs, or raise ValueError."""
+        w, h = self.world.width, self.world.height
+        inside = 0.0 <= x <= w and 0.0 <= y <= h
+        if inside and not self._occupancy[self.world.world_to_cell(x, y)]:
+            return x, y, ""
+        problem = (
+            "is inside or too close to an obstacle or wall"
+            if inside
+            else f"is outside the {w:g} x {h:g} m world"
+        )
+        nearest = self._nearest_free(x, y)
+        if nearest is not None and math.dist((x, y), nearest) <= self.SNAP_DISTANCE:
+            return nearest[0], nearest[1], f"({x:.2f}, {y:.2f}) {problem}"
+        raise ValueError(f"target ({x:.2f}, {y:.2f}) {problem}" + self._nearest_free_hint(x, y))
+
+    def _nearest_free_hint(self, x: float, y: float) -> str:
+        """'; nearest free point is (x, y)' for a rejected target, so the model can retry."""
+        nearest = self._nearest_free(x, y)
+        if nearest is None:
+            return ""
+        return f"; nearest free point is ({nearest[0]:.2f}, {nearest[1]:.2f})"
 
     def _taken_points(self, name: str) -> list[tuple[float, float]]:
         """Goals of other robots' active tasks, and where idle robots are parked."""
@@ -278,19 +305,8 @@ class LiveSim:
             x, y = float(args["x"]), float(args["y"])
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("x and y must be numbers") from exc
-        w, h = self.world.width, self.world.height
-        if not (0.0 <= x <= w and 0.0 <= y <= h):
-            raise ValueError(
-                f"target ({x:.2f}, {y:.2f}) is outside the {w:g} x {h:g} m world"
-                + self._nearest_free_hint(x, y)
-            )
-        row, col = self.world.world_to_cell(x, y)
-        if self._occupancy[row, col]:
-            raise ValueError(
-                f"target ({x:.2f}, {y:.2f}) is inside or too close to an obstacle"
-                + self._nearest_free_hint(x, y)
-            )
         requested = (x, y)
+        x, y, snap_note = self._reachable_target(x, y)
         x, y = self._spread_target(ant.name, x, y)
         pose = ant.state.pose
         # Route around the other robots where possible; the plain plan ignores them and
@@ -309,12 +325,7 @@ class LiveSim:
             "detail": (
                 f"{ant.name} heading to ({x:.2f}, {y:.2f}) as {task.id}: "
                 f"{length:.1f} m path, {len(path)} waypoints"
-                + (
-                    f" (moved from ({requested[0]:.2f}, {requested[1]:.2f}), "
-                    "which another robot already holds)"
-                    if math.dist(requested, (x, y)) > 1e-6
-                    else ""
-                )
+                + _adjust_note(requested, (x, y), snap_note)
             ),
             "task_id": task.id,
             "agent_ids": [ant.name],
@@ -885,3 +896,15 @@ class MissionRunner:
 
     def close(self) -> None:
         self.hub.controls_enabled = False
+
+
+def _adjust_note(
+    requested: tuple[float, float], final: tuple[float, float], snap_note: str
+) -> str:
+    """Explain why a robot is heading somewhere other than the requested point."""
+    if math.dist(requested, final) <= 1e-6:
+        return ""
+    if snap_note:
+        return f" ({snap_note}, so using the nearest reachable point)"
+    rx, ry = requested
+    return f" (moved from ({rx:.2f}, {ry:.2f}), which another robot already holds)"

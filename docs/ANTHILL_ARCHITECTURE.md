@@ -150,8 +150,28 @@ frontend (`web/` -> `anthill/web_dist/`) on `http://127.0.0.1:8000/`.
   `SimHub`. The session loop (`anthill.session.LiveSim`) validates each call against the world,
   applies it between steps, and returns the result. Reasoning, reply text, and tool
   progress stream to the browser as server-sent events. The snapshot sent to the model
-  (`anthill.chat._context`) keeps only active goals and rounds coordinates to 2 decimals,
-  because prompt tokens dominate latency on CPU-only local models.
+  (`anthill.chat._context`) keeps only active goals, rounds coordinates to 2 decimals, and
+  adds `world.center` and `world.corners`, because prompt tokens dominate latency on
+  CPU-only local models and small models compute coordinates badly.
+- One LLM round per successful command. When every tool call succeeds, `OperatorAgent`
+  writes the progress lines itself (`_status_before`, `_status_after`) and ends the turn;
+  only failures go back to the model. `confirm_with_llm=True` restores the model-written
+  confirmation. `reasoning_effort` (default `"none"`, env `LLM_REASONING_EFFORT`) is sent
+  with each request and dropped once if the provider rejects it.
+- Guards that hold whatever the model does. Split by where the fact lives:
+  - In `OperatorAgent` (knows the snapshot): robot names in the operator's message that
+    are not in the world are answered without an LLM call; tool calls on unknown robots
+    are not run and not retried; code-written status lines are stripped from chat history
+    (`_strip_status`) so the model cannot copy them as fake results; a round with no tool
+    call but status-like text raises a "did not call a tool" notice.
+  - In `LiveSim._move` (knows the occupancy grid and other robots' goals): near-miss
+    targets within `SNAP_DISTANCE` (1 m) of a reachable cell are moved there
+    (`_reachable_target`); farther ones are rejected with the nearest free point; targets
+    another robot already holds are moved to the nearest free cell at least
+    `2 × footprint + 0.1 m` away (`_spread_target`). The result text explains any change.
+- `GET /api/llm-models` lists the provider's models (`OperatorAgent.list_models`, i.e.
+  `GET /v1/models`) and `POST /api/llm-model` switches `OperatorAgent.model` on the running
+  server (`SimHub.set_model`). The web chat header renders this as a model selector.
 - A* plans ignore other robots, so two ants on crossing paths can block each other.
   `LiveSim` handles this in two places. `move_robot` first plans around the other
   robots' current positions (`LiveSim._plan_around_robots`, which inflates each robot by

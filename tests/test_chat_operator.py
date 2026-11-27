@@ -151,8 +151,6 @@ def test_live_sim_validates_and_applies_commands() -> None:
 
     with pytest.raises(ValueError, match="outside"):
         sim.apply("move_robot", {"robot": "ant_0", "x": 20, "y": 1})
-    with pytest.raises(ValueError, match="obstacle"):
-        sim.apply("move_robot", {"robot": "ant_0", "x": 4.25, "y": 2.0})
     with pytest.raises(ValueError, match="unknown robot"):
         sim.apply("move_robot", {"robot": "ant_9", "x": 1, "y": 1})
 
@@ -163,6 +161,11 @@ def test_live_sim_validates_and_applies_commands() -> None:
     assert sim.tasks[-1].status.value == "completed"
     pose = sim.ants["ant_0"].state.pose
     assert abs(pose.x - 7.0) < 0.3 and abs(pose.y - 1.0) < 0.3
+
+    # A target just inside a wall is corrected to the nearest reachable point.
+    snapped = sim.apply_detailed("move_robot", {"robot": "ant_1", "x": 4.25, "y": 2.0})
+    assert "inside or too close to an obstacle" in snapped["detail"]
+    assert "nearest reachable point" in snapped["detail"]
 
     assert sim.apply("stop_robot", {"robot": "all"}) == "stopped ant_0, ant_1"
 
@@ -361,7 +364,73 @@ def test_same_target_for_two_robots_is_spread_out() -> None:
     assert math.dist(goal_0, goal_1) >= 2 * sim.footprint
 
 
-def test_rejected_target_suggests_nearest_free_point() -> None:
+def test_corner_target_is_snapped_and_far_target_rejected() -> None:
     sim = _live_sim()
-    with pytest.raises(ValueError, match=r"nearest free point is \(\d"):
-        sim.apply_detailed("move_robot", {"robot": "ant_0", "x": 0, "y": 0})
+    corner = sim.apply_detailed("move_robot", {"robot": "ant_0", "x": 0, "y": 0})
+    assert "nearest reachable point" in corner["detail"]
+    gx, gy = sim.ant_task["ant_0"].goal
+    assert 0 < gx < 1 and 0 < gy < 1
+    with pytest.raises(ValueError, match=r"outside .*nearest free point is \(\d"):
+        sim.apply_detailed("move_robot", {"robot": "ant_1", "x": 20, "y": 1})
+
+
+_FOUR_ANTS = {"robots": [{"name": f"ant_{i}", "x": 1.0, "y": 1.0} for i in range(4)]}
+
+
+def test_unknown_robot_in_message_is_answered_without_llm() -> None:
+    client = _FakeClient()
+    agent = OperatorAgent(client=client, model="fake")
+    events = list(agent.stream("ant 7 should move to ant 2", _FOUR_ANTS, execute=lambda n, a: {}))
+    content = "".join(e["delta"] for e in events if e["type"] == "content")
+    assert content == "No such robot: ant_7. Robots in this world: ant_0, ant_1, ant_2, ant_3."
+    assert client.chat.completions.calls == []  # no LLM call at all
+    assert events[-1]["type"] == "done"
+
+
+def test_tool_call_on_unknown_robot_is_not_executed_or_retried() -> None:
+    class _CallsAnt7(_FakeCompletions):
+        def create(self, **kwargs: Any) -> list[dict[str, Any]]:
+            self.calls.append(kwargs)
+            call = {
+                "index": 0,
+                "id": "c1",
+                "function": {"name": "move_robot", "arguments": '{"robot":"ant_7","x":2,"y":3}'},
+            }
+            return [{"choices": [{"delta": {"tool_calls": [call]}}]}]
+
+    client = _FakeClient()
+    client.chat.completions = _CallsAnt7()
+    agent = OperatorAgent(client=client, model="fake")
+    executed: list[str] = []
+    events = list(
+        agent.stream("move the last robot", _FOUR_ANTS, execute=lambda n, a: executed.append(n))
+    )
+    assert executed == []
+    assert len(client.chat.completions.calls) == 1  # not retried with another robot
+    content = "".join(e["delta"] for e in events if e["type"] == "content")
+    assert "✗ no such robot 'ant_7'" in content
+    assert content.endswith("Done: 0 commands sent, 1 skipped (no such robot).")
+
+
+def test_fake_status_lines_are_flagged_and_kept_out_of_history() -> None:
+    class _Fakes(_FakeCompletions):
+        def create(self, **kwargs: Any) -> list[dict[str, Any]]:
+            self.calls.append(kwargs)
+            text = "Target: ant_2 → (1, 1)\nWorking out path…\n✓ ant_2 heading to (1.00, 1.00)"
+            return [{"choices": [{"delta": {"content": text}}]}]
+
+    client = _FakeClient()
+    client.chat.completions = _Fakes()
+    agent = OperatorAgent(client=client, model="fake")
+    history = [
+        {"role": "user", "content": "move ant 1"},
+        {
+            "role": "assistant",
+            "content": "Target: ant_1 → (2, 2)\n✓ ant_1 heading\nDone: 1 command sent.",
+        },
+    ]
+    events = list(agent.stream("move ant 2", _FOUR_ANTS, history=history, execute=lambda n, a: {}))
+    notices = [e["message"] for e in events if e["type"] == "notice"]
+    assert notices and "did not call a tool" in notices[0]
+    sent = client.chat.completions.calls[0]["messages"]
+    assert [m["role"] for m in sent] == ["system", "user", "user"]  # status-only reply dropped

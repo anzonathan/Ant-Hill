@@ -105,17 +105,52 @@ Fixes:
 
 Fix (deterministic, independent of the model): if a target is within `2 × footprint + 0.1 m` of another robot's active goal or of a parked robot, it is moved to the nearest free cell that respects that spacing. The result says so: `ant_1 heading to (2.12, 2.62) … (moved from (2.50, 3.00), which another robot already holds)`.
 
-### 5.6 Thinking display (`web/src/components/ChatPanel.tsx`)
+### 5.6 Correcting near-miss targets instead of rejecting them (`anthill/session.py`)
+
+**Issue observed** (log `20261128-011017`, `qwen3:1.7b`, thinking off): "send ant2 and ant 1 to the left most corners" → both ants sent to exactly **(0, 0)**. Rejected (an exact corner is never reachable: the 0.17 m body overlaps the walls), so the UI showed ✗. On the retry the model only **described** the suggested point in text ("the nearest free point is (0.38, 0.38)") and made no tool call, so the turn ended with nothing moved. It also read "left most corners" as a single point.
+
+Fixes:
+- A target that is in a wall/obstacle or outside the world, but within **1.0 m** of a reachable cell, is moved to the nearest reachable cell and the result says so: `ant_1 heading to (0.38, 0.38) … ((0.00, 0.00) is inside or too close to an obstacle or wall, so using the nearest reachable point)`. Targets farther off (typos, wrong units) are still rejected with the nearest-free-point hint.
+- The snapshot now includes `world.corners` (`bottom_left`, `bottom_right`, `top_left`, `top_right`); the prompt says "left corners" means bottom_left and top_left, and to call the tool again rather than describe the fix.
+
+Same command after the fix (simulator only, 8 × 6 m test world): ant_1 → (0.38, 0.38), ant_0 → (0.38, 5.62).
+
+Also seen in that log: two round-1 calls 2 s apart for the same message (85 s and 123 s). Two turns running at once share the CPU and roughly double each one's latency; likely a second browser tab or a resubmit.
+
+### 5.7 Thinking display (`web/src/components/ChatPanel.tsx`)
 
 Reasoning now renders in a fixed-height (160 px) box that scrolls internally and follows new text while streaming; scrolling up pauses following until the reader returns to the bottom. The chat no longer grows with every thought.
 
+### 5.8 Robots that do not exist, and faked tool results (`anthill/chat.py`)
+
+**Issue observed** (log `20261128-011738`, `qwen3:1.7b`, thinking off, 4 robots `ant_0`–`ant_3`): "ant 7 should move to ant 2" produced **no tool call**. Instead the model wrote, as plain reply text:
+
+```
+Calling move_robot for ant_7 to reach ant_2's position. …
+Target: ant_7 → (7.96, 0.97)
+Working out path…
+✓ ant_7 heading to (7.96, 0.97) as cmd_1: 0.0 m
+```
+
+It copied the status-line format that §5.1 writes into the chat, which the browser sends back as chat history, and faked a success for a robot that does not exist. The UI showed a ✓ although nothing ran. This is a hallucinated tool result caused by the model imitating its own context.
+
+Fixes (all deterministic, none rely on the model):
+- **Pre-check the operator's message.** Robot mentions such as "ant 7" / "ant_7" that are not in the world are answered immediately, with no LLM call: `No such robot: ant_7. Robots in this world: ant_0, ant_1, ant_2, ant_3.` (logged as `unknown_robot`).
+- **Check every tool call's robot.** A call naming a robot that is not in the snapshot is not executed and **not retried** (a retry invites the model to substitute some other robot): `✗ no such robot 'ant_7' (robots: …)`, then `Done: 0 commands sent, 1 skipped (no such robot).` Recorded as `unknown_robot: true` on the `tool_result`. `stop_robot` with `all` is still allowed.
+- **Keep status lines out of history.** Code-written lines (`Target:`, `Working out path…`, `✓`, `✗`, `Done:`) are stripped from assistant turns before they are sent to the model, so there is nothing to imitate.
+- **Flag described-but-not-called actions.** If a round ends with no tool call but the reply contains status-like text (`✓`, `heading to (`, `Working out path`), the UI shows a warning: "The model described a robot action but did not call a tool, so nothing moved." (logged as `fake_action`).
+
+Research point: with a small model, any structured text the system writes into the conversation becomes a template the model may reproduce as fake output. System-generated status should either stay out of the model's context or be clearly separated from it.
+
 ## 6. Results
 
-| Configuration | Command: "All ants should go to the center" | Time | Outcome |
+| Configuration | Model output (command: "All ants should go to the center" unless stated) | Time | Outcome |
 |---|---|---|---|
 | `granite4:3b`, original 3-round flow, throttled + loaded CPU | (similar commands, §2) | 2–5 min per round | moved |
 | `qwen3:1.7b`, thinking on, one-round flow | 4 × `(0, 0)` | 86 s (+ retry 55 s+) | all rejected, nothing moved |
 | `qwen3:1.7b`, thinking off (`reasoning_effort: "none"`), centre in snapshot | 4 × `(6, 4)` | **20 s** | correct point; spread by the simulator (§5.5) |
+| `qwen3:1.7b`, thinking off, live app | "send ant2 and ant 1 to the left most corners" → 2 × `(0, 0)` | 85 s (+16 s retry, no tool call) | rejected, nothing moved; fixed by §5.6 |
+| `qwen3:1.7b`, thinking off, live app | "ant 7 should move to ant 2" (no ant_7) → no tool call, fake `✓ ant_7 heading to …` text | 23 s | false success shown; fixed by §5.8 (now answered instantly, no LLM call) |
 
 ## 7. Tests
 

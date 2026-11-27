@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from collections.abc import Callable, Iterator
 from typing import Any, Protocol
@@ -91,11 +92,14 @@ and goals are in the JSON snapshot sent with each message.
 
 To act, call the tools: move_robot to send a robot somewhere, stop_robot to halt it.
 To move several robots, make all the tool calls together in one reply.
-Pick targets inside the world and away from obstacles. (0, 0) is a corner, not the
-center: the center is world.center in the snapshot. When sending several robots to the
-same place, give each robot its own point about 0.6 m apart (for example around the
-center: center, center + (0.6, 0), center - (0.6, 0), center + (0, 0.6)). If a failed
-call names a nearest free point, use it.
+Pick targets inside the world and away from obstacles. (0, 0) is the bottom-left
+corner, not the center: the center is world.center and the four corners are
+world.corners in the snapshot ("left corners" means bottom_left and top_left). Targets
+at a corner or wall are moved to the nearest reachable point for you. When sending
+several robots to the same place, give each robot its own point about 0.6 m apart
+(for example around the center: center, center + (0.6, 0), center - (0.6, 0),
+center + (0, 0.6)). If a failed call names a nearest free point, call the tool again
+with it; do not just describe it.
 
 Be brief. Think in one or two short sentences, then call the tools straight away. Do not
 write a reply after calling tools: the simulator reports progress to the operator itself.
@@ -189,6 +193,19 @@ def _center(state: dict[str, Any]) -> list[float] | None:
         return None
 
 
+def _corners(state: dict[str, Any]) -> dict[str, list[float]] | None:
+    try:
+        w, h = float(state["width"]), float(state["height"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return {
+        "bottom_left": [0.0, 0.0],
+        "bottom_right": [w, 0.0],
+        "top_left": [0.0, h],
+        "top_right": [w, h],
+    }
+
+
 def _context(state: dict[str, Any]) -> dict[str, Any]:
     """The compact sim snapshot sent to the model.
 
@@ -201,6 +218,7 @@ def _context(state: dict[str, Any]) -> dict[str, Any]:
             "width": state.get("width"),
             "height": state.get("height"),
             "center": _center(state),
+            "corners": _corners(state),
         },
         "step": state.get("step"),
         "sim_time": round(float(sim_time), 1) if sim_time is not None else None,
@@ -276,10 +294,36 @@ def _status_before(name: str, args: dict[str, Any]) -> str:
     return f"Running {name}…\n"
 
 
-def _status_after(result: dict[str, Any]) -> str:
+def _status_after(result: dict[str, Any], retry: bool = True) -> str:
     """Progress line built from a tool result."""
     detail = str(result.get("detail", "")).strip()
-    return f"✓ {detail}\n" if result.get("ok") else f"✗ {detail} (asking the model to retry)\n"
+    if result.get("ok"):
+        return f"✓ {detail}\n"
+    return f"✗ {detail}" + (" (asking the model to retry)\n" if retry else "\n")
+
+
+# Lines this module writes itself (see `_status_before` / `_status_after`). They are
+# removed from chat history so the model cannot copy them and fake a successful move.
+_STATUS_LINE = re.compile(r"^\s*(Target: |Working out path|Stopping |Running |✓ |✗ |Done: )")
+# Signs the model wrote a robot action as text instead of calling a tool.
+_FAKE_ACTION = re.compile(r"(✓|heading to \(|Working out path)")
+_ROBOT_MENTION = re.compile(r"\bant[\s_-]*(\d+)\b", re.IGNORECASE)
+
+
+def _strip_status(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not _STATUS_LINE.match(line)).strip()
+
+
+def _robot_names(state: dict[str, Any]) -> list[str]:
+    return [str(r.get("name")) for r in state.get("robots", []) if r.get("name")]
+
+
+def _unknown_robot_mentions(message: str, robots: list[str]) -> list[str]:
+    """Robots like "ant 7" named in the operator's message that are not in the world."""
+    if not robots:
+        return []
+    mentioned = dict.fromkeys(f"ant_{n}" for n in _ROBOT_MENTION.findall(message))
+    return [name for name in mentioned if name not in robots]
 
 
 def _usage(chunk: Any) -> tuple[int, int] | None:
@@ -344,9 +388,27 @@ class OperatorAgent:
         history: list[dict[str, str]] | None = None,
         execute: ExecuteFn | None = None,
     ) -> Iterator[Event]:
+        robots = _robot_names(state)
+        missing = _unknown_robot_mentions(message, robots)
+        if missing:
+            # Answer without an LLM call: the model would otherwise guess, swap in a
+            # different robot, or claim a move that never happened.
+            self._log("unknown_robot", message=message, missing=missing, robots=robots)
+            yield {
+                "type": "content",
+                "delta": (
+                    f"No such robot: {', '.join(missing)}. "
+                    f"Robots in this world: {', '.join(robots)}."
+                ),
+            }
+            yield {"type": "done"}
+            return
+
         messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
         for turn in (history or [])[-MAX_HISTORY_TURNS:]:
             role, content = turn.get("role"), turn.get("content")
+            if role == "assistant" and isinstance(content, str):
+                content = _strip_status(content)
             if role in ("user", "assistant") and isinstance(content, str) and content:
                 messages.append({"role": role, "content": content})
         messages.append(
@@ -437,6 +499,15 @@ class OperatorAgent:
                     self._log_call(rec)
 
                 if not ordered or execute is None:
+                    if execute is not None and _FAKE_ACTION.search("".join(rec.content)):
+                        self._log("fake_action", call_id=rec.call_id, turn_id=turn_id)
+                        yield {
+                            "type": "notice",
+                            "message": (
+                                "The model described a robot action but did not call a "
+                                "tool, so nothing moved. Try rephrasing the command."
+                            ),
+                        }
                     break
 
                 messages.append(
@@ -457,7 +528,9 @@ class OperatorAgent:
                     }
                 )
                 reprompt = False
+                sent, skipped = 0, 0
                 for call in ordered:
+                    unknown = False
                     result, tool_rec = None, {
                         "tool_call_id": call["id"],
                         "name": call["name"],
@@ -483,6 +556,18 @@ class OperatorAgent:
                             tool_rec["schema_valid"] = False
                             tool_rec["schema_errors"] = problems
                             result = {"ok": False, "detail": "; ".join(problems)}
+                    if result is None and robots and "robot" in args:
+                        name = str(args["robot"]).strip()
+                        is_all = call["name"] == "stop_robot" and name.lower() == "all"
+                        if not is_all and name not in robots:
+                            # Never retried: the model would just pick some other robot.
+                            unknown = True
+                            result = {
+                                "ok": False,
+                                "detail": (
+                                    f"no such robot '{name}' (robots: {', '.join(robots)})"
+                                ),
+                            }
                     if result is None:
                         yield {
                             "type": "tool",
@@ -497,9 +582,14 @@ class OperatorAgent:
                         result = execute(call["name"], args)
                         tool_rec["executed"] = True
                     if not self.confirm_with_llm:
-                        yield {"type": "content", "delta": _status_after(result)}
-                    if not result.get("ok"):
+                        yield {"type": "content", "delta": _status_after(result, not unknown)}
+                    if result.get("ok"):
+                        sent += 1
+                    elif unknown:
+                        skipped += 1
+                    else:
                         reprompt = True  # the next round re-asks after a failure
+                    tool_rec["unknown_robot"] = unknown
                     self._log(
                         "tool_result",
                         call_id=rec.call_id,
@@ -528,11 +618,10 @@ class OperatorAgent:
                         }
                     )
                 if not reprompt and not self.confirm_with_llm:
-                    n = len(ordered)
-                    yield {
-                        "type": "content",
-                        "delta": f"Done: {n} command{'' if n == 1 else 's'} sent.",
-                    }
+                    done = f"Done: {sent} command{'' if sent == 1 else 's'} sent"
+                    if skipped:
+                        done += f", {skipped} skipped (no such robot)"
+                    yield {"type": "content", "delta": done + "."}
                     break
         except Exception as exc:  # noqa: BLE001 - surface provider errors to the UI
             yield {"type": "error", "message": f"LLM error: {exc}"}
