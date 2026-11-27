@@ -1,7 +1,7 @@
 // LLM operator chat: streams the model's reasoning, its tool calls (robot actions),
 // and its reply as they happen. Messages scroll inside a fixed-height panel.
 
-import {useCallback, useRef, useState, type CSSProperties} from 'react';
+import {useCallback, useEffect, useRef, useState, type CSSProperties} from 'react';
 
 import {
   ChatComposer,
@@ -17,11 +17,12 @@ import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
 import {Stack} from '@astryxdesign/core/Layout';
 import {Markdown} from '@astryxdesign/core/Markdown';
+import {Selector} from '@astryxdesign/core/Selector';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {LightBulbIcon} from '@heroicons/react/24/outline';
 
-import {streamChat, type ChatEvent, type ChatTurn} from '../api';
+import {fetchLlmModels, setLlmModel, streamChat, type ChatEvent, type ChatTurn} from '../api';
 import type {LlmStatus} from '../types';
 
 type ToolCall = {
@@ -55,7 +56,24 @@ const styles: Record<string, CSSProperties> = {
   // Same sizing the Astryx ai-chat template gives ChatLayout: fill the panel and
   // scroll inside it, so the composer stays put and older messages scroll up.
   chatLayout: {flex: 1, minHeight: 0},
+  // Thinking scrolls inside a fixed-height box instead of growing the chat.
+  reasoningBox: {maxHeight: 160, overflowY: 'auto', overscrollBehavior: 'contain'},
 };
+
+/** Keeps a scroll box pinned to its newest text unless the user scrolled up to read. */
+function useFollowScroll(text: string) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const isPinned = useRef(true);
+  useEffect(() => {
+    const el = ref.current;
+    if (el && isPinned.current) el.scrollTop = el.scrollHeight;
+  }, [text]);
+  const onScroll = () => {
+    const el = ref.current;
+    if (el) isPinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+  };
+  return {ref, onScroll};
+}
 
 function llmIndicator(status: LlmStatus | null) {
   if (!status) return {variant: 'error' as const, text: 'Server unreachable'};
@@ -137,6 +155,7 @@ function ReasoningBlock({
 }) {
   const isThinking = message.isStreaming && message.reasoningMs === null;
   const isOpen = message.isReasoningOpen ?? isThinking;
+  const {ref: reasoningRef, onScroll: onReasoningScroll} = useFollowScroll(message.reasoning);
   const label = isThinking
     ? 'Thinking…'
     : `Thought for ${((message.reasoningMs ?? 0) / 1000).toFixed(1)} s`;
@@ -151,11 +170,13 @@ function ReasoningBlock({
           <Text type="supporting">{label}</Text>
         </Stack>
       }>
-      <Text as="div" type="supporting" display="block">
-        <Markdown density="compact" isStreaming={isThinking}>
-          {message.reasoning}
-        </Markdown>
-      </Text>
+      <div ref={reasoningRef} onScroll={onReasoningScroll} style={styles.reasoningBox}>
+        <Text as="div" type="supporting" display="block">
+          <Markdown density="compact" isStreaming={isThinking}>
+            {message.reasoning}
+          </Markdown>
+        </Text>
+      </div>
     </Collapsible>
   );
 }
@@ -223,6 +244,49 @@ export function ChatPanel({llmStatus}: Props) {
   const abortRef = useRef<AbortController | null>(null);
   const nextId = useRef(1);
   const indicator = llmIndicator(llmStatus);
+  const isLlmEnabled = llmStatus?.enabled ?? false;
+  const [models, setModels] = useState<string[] | null>(null);
+  const [model, setModel] = useState<string | null>(null);
+  const [modelError, setModelError] = useState<string | null>(null);
+
+  // Ask the provider (e.g. Ollama) which models it has once chat is enabled.
+  useEffect(() => {
+    if (!isLlmEnabled) return;
+    let isClosed = false;
+    fetchLlmModels()
+      .then(data => {
+        if (isClosed) return;
+        setModels(data.models);
+        setModel(data.current);
+        setModelError(null);
+      })
+      .catch((err: unknown) => {
+        if (isClosed) return;
+        setModels([]);
+        setModelError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      isClosed = true;
+    };
+  }, [isLlmEnabled]);
+
+  const changeModel = async (next: string) => {
+    const previous = model;
+    setModel(next);
+    try {
+      await setLlmModel(next);
+      setModelError(null);
+    } catch (err) {
+      setModel(previous);
+      setModelError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const currentModel = model ?? llmStatus?.model ?? null;
+  const isLoadingModels = isLlmEnabled && models === null;
+  const known = models ?? [];
+  const modelOptions =
+    currentModel && !known.includes(currentModel) ? [currentModel, ...known] : known;
 
   const updateAssistant = useCallback(
     (id: number, fn: (m: AssistantMessage) => AssistantMessage) =>
@@ -294,13 +358,31 @@ export function ChatPanel({llmStatus}: Props) {
         <Heading level={3}>LLM operator</Heading>
         <Stack direction="horizontal" gap={1.5} align="center">
           <StatusDot
-            variant={indicator.variant}
-            label={`LLM status: ${indicator.text}`}
-            tooltip={llmStatus?.error ?? undefined}
+            variant={modelError ? 'error' : indicator.variant}
+            label={`LLM status: ${modelError ? 'Error' : indicator.text}`}
+            tooltip={modelError ?? llmStatus?.error ?? undefined}
           />
-          <Text type="supporting" maxLines={1}>
-            {indicator.text}
-          </Text>
+          {isLlmEnabled ? (
+            <Selector
+              label="Model"
+              isLabelHidden
+              size="sm"
+              variant="ghost"
+              options={modelOptions}
+              value={currentModel ?? undefined}
+              onChange={next => void changeModel(next)}
+              isLoading={isLoadingModels}
+              isDisabled={isSending}
+              disabledMessage="Wait for the current reply to finish"
+              hasSearch={modelOptions.length > 8}
+              placeholder="Choose a model"
+              emptyText={modelError ?? 'No models found'}
+            />
+          ) : (
+            <Text type="supporting" maxLines={1}>
+              {indicator.text}
+            </Text>
+          )}
         </Stack>
       </Stack>
       <ChatLayout

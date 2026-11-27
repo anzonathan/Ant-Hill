@@ -94,6 +94,11 @@ close() -> None
 
 - `sim2d` is always available and is the CI reference backend.
 - `mujoco` requires `uv sync --extra mujoco`; import never fails when MuJoCo is absent.
+  It is used from scripts only (`examples/mujoco_lekiwi_demo.py`, run with `mjpython` on
+  macOS); `anthill run --backend` accepts only `sim2d`. Known issue: `get_observation`
+  calls `mujoco.mj_ray` without the `geomid` output array that mujoco 3.1.x requires, so
+  range scans raise `TypeError` (this is why `test_milestone6_mujoco` fails). Stepping and
+  `get_state` work.
 - `isaac` uses the `IsaacSimAdapter` bridge and does not require Isaac Sim at import time.
 - `real` is the hardware integration point.
 
@@ -144,7 +149,17 @@ frontend (`web/` -> `anthill/web_dist/`) on `http://127.0.0.1:8000/`.
   (`move_robot`, `stop_robot`) are validated against their schema, then queued on
   `SimHub`. The session loop (`anthill.session.LiveSim`) validates each call against the world,
   applies it between steps, and returns the result. Reasoning, reply text, and tool
-  progress stream to the browser as server-sent events.
+  progress stream to the browser as server-sent events. The snapshot sent to the model
+  (`anthill.chat._context`) keeps only active goals and rounds coordinates to 2 decimals,
+  because prompt tokens dominate latency on CPU-only local models.
+- A* plans ignore other robots, so two ants on crossing paths can block each other.
+  `LiveSim` handles this in two places. `move_robot` first plans around the other
+  robots' current positions (`LiveSim._plan_around_robots`, which inflates each robot by
+  its footprint plus the mover's), and falls back to the plain A* path. Each tick,
+  `LiveSim._unstick` checks every navigating ant: if it has moved less than
+  `STALL_DIST` (0.05 m) in `STALL_STEPS` (50 steps, 1 s), it replans around the robots
+  and swaps the path in with `NavigateSkill.replan`. The task and its `max_steps` budget
+  are kept. The detour depends only on sim state, so mission replay stays deterministic.
 - `anthill.task_history.TaskHistory` records each task's status changes (with reasons)
   and its robot's trajectory at 10 Hz. `GET /api/tasks` and `GET /api/tasks/{id}` serve
   it for the per-task replay in the UI.

@@ -90,9 +90,17 @@ y grows upward. The world size, obstacles (circles and axis-aligned rectangles),
 and goals are in the JSON snapshot sent with each message.
 
 To act, call the tools: move_robot to send a robot somewhere, stop_robot to halt it.
-Only claim a robot moved if a tool call succeeded. If a tool call fails, explain why and
-suggest a valid alternative. Pick targets inside the world and away from obstacles.
-Keep replies short and concrete."""
+To move several robots, make all the tool calls together in one reply.
+Pick targets inside the world and away from obstacles. (0, 0) is a corner, not the
+center: the center is world.center in the snapshot. When sending several robots to the
+same place, give each robot its own point about 0.6 m apart (for example around the
+center: center, center + (0.6, 0), center - (0.6, 0), center + (0, 0.6)). If a failed
+call names a nearest free point, use it.
+
+Be brief. Think in one or two short sentences, then call the tools straight away. Do not
+write a reply after calling tools: the simulator reports progress to the operator itself.
+If you are told a tool call failed, say why in one sentence and call the tool again with a
+valid target. If the operator only asks a question, answer it in one or two sentences."""
 
 
 class _StreamingClient(Protocol):
@@ -163,11 +171,39 @@ class ThinkTagSplitter:
         return ("reasoning" if self._in_think else "content", text)
 
 
+_ACTIVE_GOAL_STATUSES = ("pending", "in_progress", "assigned")
+
+
+def _rounded(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Copy `items` with floats rounded to centimetres (full precision only costs tokens)."""
+    return [
+        {k: round(v, 2) if isinstance(v, float) else v for k, v in item.items()}
+        for item in items
+    ]
+
+
+def _center(state: dict[str, Any]) -> list[float] | None:
+    try:
+        return [round(float(state["width"]) / 2, 2), round(float(state["height"]) / 2, 2)]
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def _context(state: dict[str, Any]) -> dict[str, Any]:
+    """The compact sim snapshot sent to the model.
+
+    Prompt tokens dominate latency on CPU-only local models, so the snapshot keeps
+    only active goals (finished ones accumulate all session) and rounds coordinates.
+    """
+    sim_time = state.get("sim_time")
     return {
-        "world": {"width": state.get("width"), "height": state.get("height")},
+        "world": {
+            "width": state.get("width"),
+            "height": state.get("height"),
+            "center": _center(state),
+        },
         "step": state.get("step"),
-        "sim_time": state.get("sim_time"),
+        "sim_time": round(float(sim_time), 1) if sim_time is not None else None,
         "robots": [
             {
                 "name": r.get("name"),
@@ -178,10 +214,12 @@ def _context(state: dict[str, Any]) -> dict[str, Any]:
             }
             for r in state.get("robots", [])
         ],
-        "goals": state.get("tasks", []),
+        "goals": _rounded(
+            [t for t in state.get("tasks", []) if t.get("status") in _ACTIVE_GOAL_STATUSES]
+        ),
         "obstacles": {
-            "circles": state.get("circles", []),
-            "rects": state.get("rects", []),
+            "circles": _rounded(state.get("circles", [])),
+            "rects": _rounded(state.get("rects", [])),
         },
     }
 
@@ -228,6 +266,22 @@ def validate_tool_args(name: str, args: dict[str, Any]) -> list[str]:
     return errors
 
 
+def _status_before(name: str, args: dict[str, Any]) -> str:
+    """Progress line shown before a tool call runs (no LLM round needed)."""
+    if name == "move_robot":
+        target = f"({args.get('x')}, {args.get('y')})"
+        return f"Target: {args.get('robot')} → {target}\nWorking out path…\n"
+    if name == "stop_robot":
+        return f"Stopping {args.get('robot')}…\n"
+    return f"Running {name}…\n"
+
+
+def _status_after(result: dict[str, Any]) -> str:
+    """Progress line built from a tool result."""
+    detail = str(result.get("detail", "")).strip()
+    return f"✓ {detail}\n" if result.get("ok") else f"✗ {detail} (asking the model to retry)\n"
+
+
 def _usage(chunk: Any) -> tuple[int, int] | None:
     usage = _get(chunk, "usage")
     if not usage:
@@ -248,13 +302,30 @@ class OperatorAgent:
         temperature: float = 0.2,
         seed: int | None = None,
         log: LLMCallLog | None = None,
+        confirm_with_llm: bool = False,
+        reasoning_effort: str | None = "none",
     ) -> None:
         self.client = client
         self.model = model
         self.temperature = temperature
         self.seed = seed
         self.log = log
+        # False: once every tool call succeeds, the turn ends with status lines written
+        # from the tool results, saving a slow LLM round. True: the model writes the reply.
+        self.confirm_with_llm = confirm_with_llm
+        # Thinking models (Qwen3, DeepSeek-R1) write hundreds of reasoning tokens per
+        # call, which takes minutes on a CPU. "none" turns that off; None sends nothing
+        # and leaves the model's default. Dropped automatically if the provider rejects it.
+        self.reasoning_effort = reasoning_effort
         self._include_usage = True
+        self._send_reasoning_effort = True
+
+    def list_models(self) -> list[str]:
+        """Model ids the provider offers (`GET /v1/models`), sorted."""
+        page = self.client.models.list()
+        items = getattr(page, "data", page)
+        ids = {str(_get(m, "id")) for m in items if _get(m, "id")}
+        return sorted(ids)
 
     # Plain (non-streaming) use, e.g. `POST /api/chat`.
     def __call__(self, message: str, state: dict[str, Any]) -> str:
@@ -283,7 +354,7 @@ class OperatorAgent:
                 "role": "user",
                 "content": (
                     "Live simulation snapshot (JSON):\n"
-                    + json.dumps(_context(state), sort_keys=True)
+                    + json.dumps(_context(state), sort_keys=True, separators=(",", ":"))
                     + "\n\nOperator message: "
                     + message
                 ),
@@ -421,8 +492,12 @@ class OperatorAgent:
                             "status": "running",
                             "detail": "",
                         }
+                        if not self.confirm_with_llm:
+                            yield {"type": "content", "delta": _status_before(call["name"], args)}
                         result = execute(call["name"], args)
                         tool_rec["executed"] = True
+                    if not self.confirm_with_llm:
+                        yield {"type": "content", "delta": _status_after(result)}
                     if not result.get("ok"):
                         reprompt = True  # the next round re-asks after a failure
                     self._log(
@@ -452,6 +527,13 @@ class OperatorAgent:
                             ),
                         }
                     )
+                if not reprompt and not self.confirm_with_llm:
+                    n = len(ordered)
+                    yield {
+                        "type": "content",
+                        "delta": f"Done: {n} command{'' if n == 1 else 's'} sent.",
+                    }
+                    break
         except Exception as exc:  # noqa: BLE001 - surface provider errors to the UI
             yield {"type": "error", "message": f"LLM error: {exc}"}
         yield {"type": "done"}
@@ -471,16 +553,23 @@ class OperatorAgent:
             kwargs["tool_choice"] = "auto"
         if self._include_usage:
             kwargs["stream_options"] = {"include_usage": True}
-        try:
-            stream = self.client.chat.completions.create(**kwargs)
-        except Exception as exc:
-            if not self._include_usage or "stream_options" not in str(exc):
-                raise
-            # Provider rejects usage reporting: retry without it, estimate tokens instead.
-            self._include_usage = False
-            kwargs.pop("stream_options")
-            stream = self.client.chat.completions.create(**kwargs)
-        return iter(stream)
+        if self.reasoning_effort and self._send_reasoning_effort:
+            kwargs["reasoning_effort"] = self.reasoning_effort
+        while True:
+            try:
+                return iter(self.client.chat.completions.create(**kwargs))
+            except Exception as exc:
+                text = str(exc)
+                if "reasoning_effort" in kwargs and "reasoning" in text:
+                    # Provider or model has no reasoning control: send without it.
+                    self._send_reasoning_effort = False
+                    kwargs.pop("reasoning_effort")
+                elif "stream_options" in kwargs and "stream_options" in text:
+                    # Provider rejects usage reporting: estimate tokens instead.
+                    self._include_usage = False
+                    kwargs.pop("stream_options")
+                else:
+                    raise
 
     # -- logging -----------------------------------------------------------
     def _log(self, record: str, **fields: Any) -> None:
@@ -518,6 +607,9 @@ class OperatorAgent:
             params={
                 "temperature": self.temperature,
                 "seed": self.seed,
+                "reasoning_effort": (
+                    self.reasoning_effort if self._send_reasoning_effort else None
+                ),
                 "stream": True,
                 "tools": [t["function"]["name"] for t in OPERATOR_TOOLS] if rec.use_tools else [],
             },
@@ -620,7 +712,14 @@ def make_llm_chat_handler(
         if key is not None:
             kwargs["api_key"] = key
         client = OpenAI(**kwargs)
-    return OperatorAgent(client=client, model=resolved_model, seed=seed, log=log)
+    effort = os.getenv("LLM_REASONING_EFFORT", "none").strip().lower()
+    return OperatorAgent(
+        client=client,
+        model=resolved_model,
+        seed=seed,
+        log=log,
+        reasoning_effort=None if effort in ("", "default") else effort,
+    )
 
 
 def get_llm_model(model: str | None = None) -> str:

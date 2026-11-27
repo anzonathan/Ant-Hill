@@ -147,6 +147,21 @@ export function useSimState(): {state: SimState | null; isConnected: boolean} {
   return {state, isConnected};
 }
 
+export type LlmModels = {models: string[]; current: string | null; error?: string};
+
+/** Models the configured provider (e.g. Ollama) offers, and the one in use. */
+export async function fetchLlmModels(): Promise<LlmModels> {
+  const res = await fetch('/api/llm-models', {cache: 'no-store'});
+  const data = (await res.json()) as LlmModels;
+  if (!res.ok) throw new Error(data.error ?? `${res.status} ${res.statusText}`);
+  return data;
+}
+
+/** Switches the chat to `model` for the next message. */
+export async function setLlmModel(model: string): Promise<void> {
+  await postJson('/api/llm-model', {model});
+}
+
 /** Polls `/api/llm-status` every 10 s. */
 export function useLlmStatus(): LlmStatus | null {
   const [status, setStatus] = useState<LlmStatus | null>(null);

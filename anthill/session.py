@@ -40,6 +40,7 @@ from anthill.mission import (
     load_mission,
     resolve_mission_file,
 )
+from anthill.planning.astar import _astar_grid
 from anthill.planning.astar import plan as plan_astar
 from anthill.server import SimHub
 from anthill.skills.navigate import NavigateSkill
@@ -148,6 +149,8 @@ class LiveSim:
         self._loop_start = time.perf_counter()
         self._n_task = 0
         self._n_cmd = 0
+        # name -> (step, x, y) of the last time the ant made progress; see _unstick.
+        self._progress: dict[str, tuple[int, float, float]] = {}
 
     # -- task bookkeeping ---------------------------------------------------
     def assign(
@@ -224,6 +227,51 @@ class LiveSim:
             raise ValueError(f"unknown robot '{robot}'. Robots: {', '.join(self.order)}")
         return self.ants[robot]
 
+    def _nearest_free_hint(self, x: float, y: float) -> str:
+        """'; nearest free point is (x, y)' for a rejected target, so the model can retry."""
+        rows, cols = np.nonzero(~self._occupancy)
+        if rows.size == 0:
+            return ""
+        res = self.world.resolution
+        xs, ys = (cols + 0.5) * res, (rows + 0.5) * res
+        i = int(np.argmin((xs - x) ** 2 + (ys - y) ** 2))
+        return f"; nearest free point is ({xs[i]:.2f}, {ys[i]:.2f})"
+
+    def _taken_points(self, name: str) -> list[tuple[float, float]]:
+        """Goals of other robots' active tasks, and where idle robots are parked."""
+        points = []
+        for other, other_ant in self.ants.items():
+            if other == name:
+                continue
+            task = self.ant_task.get(other)
+            if task is not None:
+                points.append((float(task.goal[0]), float(task.goal[1])))
+            else:
+                points.append(other_ant.state.pose.position())
+        return points
+
+    def _spread_target(self, name: str, x: float, y: float) -> tuple[float, float]:
+        """Move a target off a spot another robot already holds, to the nearest free one.
+
+        Small models often send every robot to the same point ("all go to the center");
+        without this they all aim for one cell and jam.
+        """
+        spacing = 2.0 * self.footprint + 0.1
+        taken = self._taken_points(name)
+        if all(math.dist((x, y), p) >= spacing for p in taken):
+            return x, y
+        rows, cols = np.nonzero(~self._occupancy)
+        res = self.world.resolution
+        xs, ys = (cols + 0.5) * res, (rows + 0.5) * res
+        ok = np.ones(xs.shape, dtype=bool)
+        for px, py in taken:
+            ok &= (xs - px) ** 2 + (ys - py) ** 2 >= spacing**2
+        if not ok.any():
+            return x, y
+        d2 = np.where(ok, (xs - x) ** 2 + (ys - y) ** 2, np.inf)
+        i = int(np.argmin(d2))
+        return float(xs[i]), float(ys[i])
+
     def _move(self, args: dict) -> dict:
         ant = self._robot(args.get("robot"))
         try:
@@ -232,12 +280,22 @@ class LiveSim:
             raise ValueError("x and y must be numbers") from exc
         w, h = self.world.width, self.world.height
         if not (0.0 <= x <= w and 0.0 <= y <= h):
-            raise ValueError(f"target ({x:.2f}, {y:.2f}) is outside the {w:g} x {h:g} m world")
+            raise ValueError(
+                f"target ({x:.2f}, {y:.2f}) is outside the {w:g} x {h:g} m world"
+                + self._nearest_free_hint(x, y)
+            )
         row, col = self.world.world_to_cell(x, y)
         if self._occupancy[row, col]:
-            raise ValueError(f"target ({x:.2f}, {y:.2f}) is inside or too close to an obstacle")
+            raise ValueError(
+                f"target ({x:.2f}, {y:.2f}) is inside or too close to an obstacle"
+                + self._nearest_free_hint(x, y)
+            )
+        requested = (x, y)
+        x, y = self._spread_target(ant.name, x, y)
         pose = ant.state.pose
-        planned = plan_astar(
+        # Route around the other robots where possible; the plain plan ignores them and
+        # can send the ant straight into a parked robot.
+        planned = self._plan_around_robots(ant.name, (x, y)) or plan_astar(
             self.world, {ant.name: (pose.x, pose.y)}, {ant.name: (x, y)}, self.footprint
         ).get(ant.name, [])
         if not planned:
@@ -251,6 +309,12 @@ class LiveSim:
             "detail": (
                 f"{ant.name} heading to ({x:.2f}, {y:.2f}) as {task.id}: "
                 f"{length:.1f} m path, {len(path)} waypoints"
+                + (
+                    f" (moved from ({requested[0]:.2f}, {requested[1]:.2f}), "
+                    "which another robot already holds)"
+                    if math.dist(requested, (x, y)) > 1e-6
+                    else ""
+                )
             ),
             "task_id": task.id,
             "agent_ids": [ant.name],
@@ -267,6 +331,70 @@ class LiveSim:
             "task_id": ",".join(cancelled) or None,
             "agent_ids": names,
         }
+
+    # -- robot-aware replanning ------------------------------------------------
+    STALL_STEPS = 50  # 1 s without progress counts as stuck
+    STALL_DIST = 0.05  # metres an ant must move to count as progress
+
+    def _plan_around_robots(
+        self, name: str, goal: tuple[float, float]
+    ) -> list[tuple[float, float]]:
+        """A* path for `name` to `goal` treating the other robots as obstacles.
+
+        Returns [] when the goal is covered by another robot or no such path exists.
+        """
+        occ = self._occupancy.copy()
+        res = self.world.resolution
+        xs = (np.arange(occ.shape[1]) + 0.5) * res
+        ys = (np.arange(occ.shape[0]) + 0.5) * res
+        gx, gy = np.meshgrid(xs, ys)
+        for other in self.order:
+            if other == name:
+                continue
+            p = self.ants[other].state.pose
+            r_eff = self.ants[other].embodiment.footprint_radius + self.footprint
+            occ |= (gx - p.x) ** 2 + (gy - p.y) ** 2 <= r_eff**2
+        pose = self.ants[name].state.pose
+        start = self.world.world_to_cell(pose.x, pose.y)
+        end = self.world.world_to_cell(*goal)
+        if occ[end]:
+            return []
+        occ[start] = False  # touching robots may inflate over the ant's own cell
+        cells = _astar_grid(occ, start, end)
+        if not cells:
+            return []
+        path = [self.world.cell_to_world(r, c) for r, c in cells]
+        if math.hypot(path[-1][0] - goal[0], path[-1][1] - goal[1]) > 1e-6:
+            path.append((float(goal[0]), float(goal[1])))
+        return path
+
+    def _unstick(self, name: str) -> None:
+        """Replan around other robots when an ant has made no progress for a while.
+
+        The planner ignores robots, so two ants on crossing paths can push against
+        each other until they time out. A stalled ant gets a detour around the
+        robots' current positions instead.
+        """
+        ant = self.ants[name]
+        skill = ant.active_skill
+        pose = ant.state.pose
+        ref = self._progress.get(name)
+        if skill is None or skill.done():
+            self._progress.pop(name, None)
+            return
+        if ref is None or math.hypot(pose.x - ref[1], pose.y - ref[2]) > self.STALL_DIST:
+            self._progress[name] = (self.steps, pose.x, pose.y)
+            return
+        if self.steps - ref[0] < self.STALL_STEPS:
+            return
+        self._progress[name] = (self.steps, pose.x, pose.y)
+        task = self.ant_task.get(name)
+        if task is None or not isinstance(skill, NavigateSkill):
+            return
+        path = self._plan_around_robots(name, task.goal)
+        if path:
+            skill.replan(path)
+            self.paths[name] = path
 
     # -- stepping -------------------------------------------------------------
     def tick(self, hub: SimHub | None, viewer: WebViewer | None, realtime: bool) -> None:
@@ -312,6 +440,7 @@ class LiveSim:
                         "reached goal" if ok else "gave up (timed out or blocked)",
                     )
                 ant.current_task_id = None
+            self._unstick(name)
         self.history.sample(
             self.steps, self.sim_time, {name: self._pose(name) for name in self.order}
         )

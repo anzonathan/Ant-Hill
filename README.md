@@ -10,6 +10,13 @@ uv sync --dev
 
 # Optional 3D MuJoCo backend
 uv sync --dev --extra mujoco
+# Open the LeKiwi demo in the MuJoCo viewer (on macOS the viewer needs mjpython, not python)
+uv run mjpython examples/mujoco_lekiwi_demo.py
+# If mjpython fails with "Library not loaded: @rpath/libpython3.12.dylib" (uv-managed
+# Python keeps libpython outside the venv), link it into the venv once:
+ln -sf "$(uv run python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')/libpython3.12.dylib" .venv/
+# Note: `anthill run` and the web app support only sim2d. MuJoCo range observations
+# (`get_observation`) currently fail on mujoco 3.1.x; see docs/ANTHILL_ARCHITECTURE.md.
 
 # LLM chat (`--web --llm`) and LLMQueen need no extra: `openai` is a core dependency.
 # Default: Ollama at http://localhost:11434 with ibm/granite4:3b (ollama pull ibm/granite4:3b).
@@ -162,13 +169,16 @@ the server re-simulates from the nearest keyframe, a copy of the session it keep
 becomes robot actions in four steps:
 
 1. The browser posts it to `POST /api/chat/stream` along with recent chat history.
-2. The server sends it to the LLM together with a JSON snapshot of the live sim
-   (world size, obstacles, robot poses, goals) and two tools: `move_robot(robot, x, y)`
-   and `stop_robot(robot | "all")`.
+2. The server sends it to the LLM together with a compact JSON snapshot of the live sim
+   (world size, obstacles, robot poses, active goals) and two tools:
+   `move_robot(robot, x, y)` and `stop_robot(robot | "all")`. Coordinates are rounded to
+   centimetres and finished goals are left out, so the prompt stays small over a long
+   session. The system prompt asks the model to make all its tool calls in one reply.
 3. Each tool call is checked against the tool schema. Valid calls are queued for the
    simulation loop, which checks them against the real world: the robot exists, the
    target is in bounds and clear of obstacles, and an A* path exists. If so, it re-plans
-   that robot's navigation skill.
+   that robot's navigation skill. The path routes around the other robots' current
+   positions when it can, and falls back to an obstacle-only path when it cannot.
 4. The result (success, or why it failed) goes back to the model, which confirms or
    retries. Failures trigger a re-prompt.
 
@@ -177,6 +187,24 @@ and the reply as they happen. The model must support tool calling: `gemma3:1b`
 does not, and the chat says so. `ibm/granite4:3b`, `granite4:micro`, and `gemma4`
 work (gemma4 also streams its reasoning). After the initial run finishes, the sim keeps
 running so chat commands still move robots until you press Ctrl+C.
+
+### Latency on CPU-only machines
+
+On a CPU-only laptop, reading the prompt dominates response time. On an Intel
+i7-7700HQ with 16 GB RAM, Ollama reads `ibm/granite4:3b` prompts at about 10–15 tokens/s
+and generates at about 10 tokens/s. Measured on that machine:
+
+| Prompt | Time to first tool call | Whole reply |
+|--------|-------------------------|-------------|
+| Before (full-precision snapshot, all goals, one tool call per round) | 279–307 s | 335–552 s |
+| After (compact snapshot, all tool calls in one reply) | 78 s | 116 s |
+
+To go faster, use a smaller tool-capable model (set `LLM_MODEL`), a hosted provider
+(`LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`), or free RAM so Ollama does not swap.
+Smaller candidates: `qwen3:1.7b` (turn its thinking off), `gemma4:e2b`, `qwen2.5:1.5b`,
+`llama3.2:1b`. These have not been benchmarked here. Smaller models are more likely to
+misread robot names and coordinates. Run `anthill logs summary` to compare latency and
+tool-call validity across models.
 
 ### LLM call log
 

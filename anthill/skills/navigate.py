@@ -61,6 +61,12 @@ class NavigateSkill:
             self._goal = self._coerce_goal(goal)
             self._path = self._plan(ant, self._goal)
 
+    def replan(self, path: Path) -> None:
+        """Swap in a new path to the same goal, keeping the step budget already used."""
+        if path:
+            self._path = [(float(x), float(y)) for x, y in path]
+            self._wp = 0
+
     def step(self, ant: Ant, obs: Observation) -> BodyCommand:
         """Compute a pure-pursuit velocity command toward the lookahead waypoint."""
         if self._reached or self._failed:

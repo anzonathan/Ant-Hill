@@ -1,0 +1,43 @@
+# Changelog
+
+## Unreleased
+
+### Fixed
+
+- **Robots stuck against each other.** Two ants on crossing paths (for example `ant_4` and
+  `ant_5` swapping sides) pushed against each other until their navigation timed out,
+  because A* ignores other robots. A chat `move_robot` re-plan then routed the ant
+  straight through the parked robot again, so it never moved.
+  - `LiveSim._unstick` (`anthill/session.py`): an ant that moves less than 0.05 m in 1 s
+    replans around the other robots' current positions. It keeps its task and step budget.
+  - `move_robot` plans around other robots first (`LiveSim._plan_around_robots`), and
+    falls back to the obstacle-only A* path.
+  - `NavigateSkill.replan(path)` (`anthill/skills/navigate.py`) swaps in a new path
+    without resetting the skill.
+  - In the logged world (6 ants, seed 42), all ants now finish by step 350. Before, two
+    of them never finished.
+
+### Changed
+
+- **Smaller LLM prompt** (`anthill/chat.py`). The sim snapshot sent with each chat
+  message:
+  - leaves out finished and failed goals, which used to pile up over a session;
+  - rounds obstacle and goal coordinates to 2 decimals, and `sim_time` to 1 decimal;
+  - is serialized as compact JSON.
+
+  The snapshot is about 40% smaller at the start of a session, and the saving grows as
+  tasks finish.
+- **One reply for several robots.** The system prompt now asks the model to make all its
+  tool calls together in one reply. Before, `granite4:3b` made one call per round, and each
+  round re-read the whole prompt.
+- Measured on an Intel i7-7700HQ (CPU-only Ollama, `ibm/granite4:3b`), for "move ant_4
+  and ant_5":
+  - time to first tool call fell from 279–307 s to 78 s;
+  - the whole reply fell from 335–552 s to 116 s.
+
+### Documented
+
+- README: CPU-only latency and model options. MuJoCo demo launch (`mjpython`).
+- Architecture doc: robot-aware replanning and prompt compaction. The MuJoCo `mj_ray`
+  known issue: `get_observation` fails on mujoco 3.1.x, and `anthill run` supports only
+  `sim2d`.

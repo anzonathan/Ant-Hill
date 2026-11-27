@@ -262,6 +262,24 @@ class SimHub:
             except queue.Empty:
                 return pending
 
+    def list_models(self) -> dict[str, Any]:
+        """Models the configured provider offers, plus the one in use."""
+        lister = getattr(self.chat_handler, "list_models", None)
+        if lister is None:
+            return {"models": [self.llm_model] if self.llm_model else [], "current": self.llm_model}
+        models = lister()
+        if self.llm_model and self.llm_model not in models:
+            models = [self.llm_model, *models]
+        return {"models": models, "current": self.llm_model}
+
+    def set_model(self, model: str) -> None:
+        """Switch the chat to `model` for the next message."""
+        if self.chat_handler is None or not hasattr(self.chat_handler, "model"):
+            raise ValueError("chat is not configured, so the model cannot be changed")
+        self.chat_handler.model = model  # type: ignore[attr-defined]
+        self.llm_model = model
+        self.llm_connected, self.llm_error = False, None
+
     def llm_status(self) -> dict[str, Any]:
         return {
             "enabled": self.chat_handler is not None,
@@ -278,6 +296,10 @@ class ChatRequest(BaseModel):
 
 def _sse(event: dict[str, Any]) -> str:
     return f"data: {json.dumps(event)}\n\n"
+
+
+class ModelRequest(BaseModel):
+    model: str = ""
 
 
 class WorldRequest(BaseModel):
@@ -301,6 +323,28 @@ def create_app(hub: SimHub, web_dist: Path | None = None) -> FastAPI:
     @app.get("/api/llm-status")
     def llm_status() -> JSONResponse:
         return JSONResponse(hub.llm_status(), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/llm-models")
+    async def llm_models() -> JSONResponse:
+        try:
+            payload = await run_in_threadpool(hub.list_models)
+        except Exception as exc:  # noqa: BLE001 - provider unreachable
+            return JSONResponse(
+                {"models": [], "current": hub.llm_model, "error": str(exc)},
+                status_code=502,
+            )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/llm-model")
+    def set_llm_model(req: ModelRequest) -> JSONResponse:
+        model = req.model.strip()
+        if not model:
+            return JSONResponse({"response": "model must not be empty"}, status_code=400)
+        try:
+            hub.set_model(model)
+        except ValueError as exc:
+            return JSONResponse({"response": str(exc)}, status_code=409)
+        return JSONResponse({"response": f"using {model}", "model": model})
 
     @app.get("/api/tasks")
     def tasks() -> JSONResponse:

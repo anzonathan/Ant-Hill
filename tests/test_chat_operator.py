@@ -88,7 +88,7 @@ class _FakeClient:
 
 def test_operator_streams_reasoning_runs_tools_and_reports_back() -> None:
     client = _FakeClient()
-    agent = OperatorAgent(client=client, model="fake")
+    agent = OperatorAgent(client=client, model="fake", confirm_with_llm=True)
     executed: list[tuple[str, dict]] = []
 
     def execute(name: str, args: dict) -> dict:
@@ -106,6 +106,24 @@ def test_operator_streams_reasoning_runs_tools_and_reports_back() -> None:
     # The tool result was sent back to the model in round 2.
     second = client.chat.completions.calls[1]["messages"]
     assert second[-1]["role"] == "tool" and second[-1]["tool_call_id"] == "c1"
+
+
+def test_operator_reports_status_without_second_llm_round() -> None:
+    client = _FakeClient()
+    agent = OperatorAgent(client=client, model="fake")
+
+    def execute(name: str, args: dict) -> dict:
+        return {"ok": True, "detail": "ant_0 heading to (2.00, 3.00): 3.6 m path"}
+
+    events = list(agent.stream("send ant_0 to 2,3", {"robots": []}, execute=execute))
+    content = "".join(e["delta"] for e in events if e["type"] == "content")
+    assert content == (
+        "Target: ant_0 → (2, 3)\nWorking out path…\n"
+        "✓ ant_0 heading to (2.00, 3.00): 3.6 m path\n"
+        "Done: 1 command sent."
+    )
+    assert len(client.chat.completions.calls) == 1  # no confirmation round
+    assert events[-1]["type"] == "done"
 
 
 def _live_sim() -> _LiveSim:
@@ -227,8 +245,9 @@ def test_chat_stream_end_to_end_moves_a_robot() -> None:
     tool_final = [e for e in events if e["type"] == "tool"][-1]
     assert tool_final["status"] == "complete", tool_final
     assert "ant_1 heading to (6.00, 5.00)" in tool_final["detail"]
-    assert "".join(e["delta"] for e in events if e["type"] == "reasoning").endswith("done")
-    assert "".join(e["delta"] for e in events if e["type"] == "content") == "ant_1 is moving."
+    content = "".join(e["delta"] for e in events if e["type"] == "content")
+    assert content.startswith("Target: ant_1 → (6, 5)\nWorking out path…\n✓ ant_1 heading to")
+    assert content.endswith("Done: 1 command sent.")
     assert events[-1]["type"] == "done"
     assert sim.ants["ant_1"].current_task_id == "cmd_1"
 
@@ -274,3 +293,75 @@ def test_task_history_records_states_and_trajectory() -> None:
     assert abs(last[1] - 2.0) < 0.3 and abs(last[2] - 1.0) < 0.3
     assert detail["path"][-1] == [2.0, 1.0]
     assert client.get("/api/tasks/nope").status_code == 404
+
+
+def test_model_selector_lists_and_switches_models() -> None:
+    class _Models:
+        def list(self) -> Any:
+            return type("Page", (), {"data": [{"id": "qwen3:4b"}, {"id": "ibm/granite4:3b"}]})()
+
+    client = _FakeClient()
+    client.models = _Models()  # type: ignore[attr-defined]
+    agent = OperatorAgent(client=client, model="ibm/granite4:3b")
+    api = TestClient(create_app(SimHub(chat_handler=agent, llm_model=agent.model)))
+
+    listed = api.get("/api/llm-models").json()
+    assert listed == {"models": ["ibm/granite4:3b", "qwen3:4b"], "current": "ibm/granite4:3b"}
+
+    assert api.post("/api/llm-model", json={"model": "qwen3:4b"}).status_code == 200
+    assert agent.model == "qwen3:4b"
+    assert api.get("/api/llm-status").json()["model"] == "qwen3:4b"
+    assert api.post("/api/llm-model", json={"model": " "}).status_code == 400
+
+
+def test_model_selector_reports_unreachable_provider() -> None:
+    class _Down:
+        def list(self) -> Any:
+            raise ConnectionError("connection refused")
+
+    client = _FakeClient()
+    client.models = _Down()  # type: ignore[attr-defined]
+    agent = OperatorAgent(client=client, model="m")
+    resp = TestClient(create_app(SimHub(chat_handler=agent, llm_model="m"))).get("/api/llm-models")
+    assert resp.status_code == 502 and "connection refused" in resp.json()["error"]
+
+
+def test_reasoning_off_by_default_and_dropped_when_rejected() -> None:
+    client = _FakeClient()
+    agent = OperatorAgent(client=client, model="fake")
+    list(agent.stream("hi", {"robots": []}))
+    assert client.chat.completions.calls[0]["reasoning_effort"] == "none"
+
+    class _Rejects(_FakeCompletions):
+        def create(self, **kwargs: Any) -> list[dict[str, Any]]:
+            if "reasoning_effort" in kwargs:
+                raise ValueError("Unrecognized request argument supplied: reasoning_effort")
+            return super().create(**kwargs)
+
+    client = _FakeClient()
+    client.chat.completions = _Rejects()
+    agent = OperatorAgent(client=client, model="fake")
+    events = list(agent.stream("hi", {"robots": []}))
+    assert not [e for e in events if e["type"] == "error"]
+    assert "reasoning_effort" not in client.chat.completions.calls[0]
+    list(agent.stream("again", {"robots": []}))  # remembered: no second rejection
+    assert "reasoning_effort" not in client.chat.completions.calls[1]
+
+
+def test_same_target_for_two_robots_is_spread_out() -> None:
+    import math
+
+    sim = _live_sim()
+    first = sim.apply_detailed("move_robot", {"robot": "ant_0", "x": 2.5, "y": 3})
+    second = sim.apply_detailed("move_robot", {"robot": "ant_1", "x": 2.5, "y": 3})
+    assert "moved from" not in first["detail"]
+    assert "another robot already holds" in second["detail"]
+    goal_0 = sim.ant_task["ant_0"].goal
+    goal_1 = sim.ant_task["ant_1"].goal
+    assert math.dist(goal_0, goal_1) >= 2 * sim.footprint
+
+
+def test_rejected_target_suggests_nearest_free_point() -> None:
+    sim = _live_sim()
+    with pytest.raises(ValueError, match=r"nearest free point is \(\d"):
+        sim.apply_detailed("move_robot", {"robot": "ant_0", "x": 0, "y": 0})

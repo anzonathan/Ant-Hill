@@ -24,6 +24,11 @@ class _Completions:
             args = {"robot": "ant_0", "x": "left" if n == 1 else 2.0, "y": 3.0}
             return [
                 {"choices": [{"delta": {"reasoning": f"round {n} thinking"}}]},
+                *(
+                    [{"choices": [], "usage": {"prompt_tokens": 321, "completion_tokens": 7}}]
+                    if n == 2
+                    else []
+                ),
                 {
                     "choices": [
                         {
@@ -90,8 +95,8 @@ def test_operator_logs_calls_schema_failures_and_reprompts(tmp_path: Path) -> No
     assert {r["run_id"] for r in records} == {"run42"}
     calls = [r for r in records if r["record"] == "llm_call"]
     tools = [r for r in records if r["record"] == "tool_result"]
-    assert [c["round"] for c in calls] == [1, 2, 3]
-    assert [c["reprompt"] for c in calls] == [False, True, False]
+    assert [c["round"] for c in calls] == [1, 2]  # success ends the turn
+    assert [c["reprompt"] for c in calls] == [False, True]
     assert len({c["turn_id"] for c in calls}) == 1
     first = calls[0]
     assert first["model"] == "fake"
@@ -100,8 +105,7 @@ def test_operator_logs_calls_schema_failures_and_reprompts(tmp_path: Path) -> No
     assert first["response"]["reasoning"] == "round 1 thinking"
     assert first["agent_ids"] == ["ant_0"]
     assert first["usage"]["source"] == "estimate"
-    assert calls[2]["usage"] == {"tokens_in": 321, "tokens_out": 7, "source": "provider"}
-    assert calls[2]["response"]["content"] == "Done."
+    assert calls[1]["usage"] == {"tokens_in": 321, "tokens_out": 7, "source": "provider"}
 
     assert tools[0]["schema_valid"] is False and tools[0]["executed"] is False
     assert tools[0]["schema_errors"] == ["'x' must be a number"]
@@ -109,7 +113,7 @@ def test_operator_logs_calls_schema_failures_and_reprompts(tmp_path: Path) -> No
     assert tools[1]["call_id"] == calls[1]["call_id"]
 
     stats = summarize(records)
-    assert stats["llm_calls"] == 3 and stats["chat_turns"] == 1
+    assert stats["llm_calls"] == 2 and stats["chat_turns"] == 1
     assert stats["reprompts"] == 1 and stats["tool_schema_failures"] == 1
     assert stats["tool_successes"] == 1 and stats["calls_with_reasoning"] == 2
 
@@ -121,7 +125,7 @@ def test_logs_cli_summary_and_sample(tmp_path: Path, capsys: Any) -> None:
 
     assert main(["logs", "summary", str(log.path)]) == 0
     out = capsys.readouterr().out
-    assert "llm calls:       3 in 1 chat turns" in out
+    assert "llm calls:       2 in 1 chat turns" in out
     assert "re-prompts:      1" in out
 
     assert main(["logs", "summary", "--json", str(log.path)]) == 0
