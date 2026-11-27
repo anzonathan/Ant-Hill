@@ -5,6 +5,18 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Anthill</title>
+    <style>
+      /* Pin the app to the viewport: panels scroll internally, the page never does. */
+      html,
+      body,
+      #root {
+        height: 100%;
+        overflow: hidden;
+      }
+      #root {
+        height: 100dvh;
+      }
+    </style>
   </head>
   <body>
     <div id="root"></div>

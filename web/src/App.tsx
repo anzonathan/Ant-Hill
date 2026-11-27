@@ -166,7 +166,7 @@ export default function App() {
           <Tab value="mission" label="Mission" />
         </TabList>
       </Stack>
-      <StackItem size="fill">
+      <StackItem size="fill" isScrollable>
         {sideTab === 'mission' ? (
           <MissionPanel session={live?.session ?? null} />
         ) : (
@@ -232,7 +232,7 @@ export default function App() {
       start={
         <>
           {!startPanel.isCollapsed && (
-            <LayoutPanel width={startPanel.size} hasDivider={false} padding={0}>
+            <LayoutPanel width={startPanel.size} hasDivider={false} padding={0} isScrollable={false}>
               {controls}
             </LayoutPanel>
           )}
@@ -263,7 +263,7 @@ export default function App() {
             label="Resize chat panel"
           />
           {!endPanel.isCollapsed && (
-            <LayoutPanel width={endPanel.size} hasDivider={false} padding={0}>
+            <LayoutPanel width={endPanel.size} hasDivider={false} padding={0} isScrollable={false}>
               <ChatPanel llmStatus={llmStatus} />
             </LayoutPanel>
           )}
