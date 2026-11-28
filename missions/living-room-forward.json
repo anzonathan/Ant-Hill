@@ -1,0 +1,79 @@
+{
+  "format": "anthill-mission",
+  "version": 1,
+  "name": "Living Room forward",
+  "saved_at": "2026-11-28T08:43:22+00:00",
+  "run_id": "54030ba48aa6",
+  "config": {
+    "world": {
+      "width": 1.2,
+      "height": 1.2,
+      "resolution": 0.25,
+      "circles": [],
+      "rects": []
+    },
+    "agents": 2,
+    "embodiment": "masterpi",
+    "seed": 42,
+    "goal_tol": 0.15,
+    "collision_mode": "slide",
+    "backend": "real",
+    "robots": [
+      "10.249.116.109:9100",
+      "10.249.116.97:9100"
+    ],
+    "calibration": {
+      "10.249.116.109:9100": {
+        "angular_scale": 1.0,
+        "linear_scale": 0.111,
+        "max_speed": 0.3,
+        "note": "2026-11-28: supply 7.5 V; drove 5 of 45 cm, +0 cm sideways; spun 360 of 360 deg",
+        "turn_sign": 1
+      },
+      "10.249.116.97:9100": {
+        "angular_scale": 1.0,
+        "linear_scale": 0.667,
+        "max_speed": 0.3,
+        "note": "2026-11-28: supply 7.9 V; drove 30 of 45 cm, +0 cm sideways; spun 360 of 360 deg",
+        "turn_sign": 1
+      }
+    }
+  },
+  "commands": [
+    {
+      "step": 2218,
+      "name": "move_robot",
+      "args": {
+        "robot": "ant_0",
+        "x": 1.2,
+        "y": 1.2
+      },
+      "source": "chat"
+    },
+    {
+      "step": 2219,
+      "name": "move_robot",
+      "args": {
+        "y": 1.2,
+        "robot": "ant_1",
+        "x": 1.2
+      },
+      "source": "chat"
+    }
+  ],
+  "checkpoints": [
+    {
+      "id": 1,
+      "step": 5289,
+      "sim_time": 105.7799999999961,
+      "label": "Step 5289"
+    },
+    {
+      "id": 2,
+      "step": 5289,
+      "sim_time": 105.7799999999961,
+      "label": "Calibration jammed"
+    }
+  ],
+  "end_step": 5289
+}
