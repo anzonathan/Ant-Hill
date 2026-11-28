@@ -332,9 +332,9 @@ function Composer({
   );
 }
 
-type Props = {llmStatus: LlmStatus | null};
+type Props = {llmStatus: LlmStatus | null; /** Leave room for the sheet's close button. */ isInSheet?: boolean};
 
-export function ChatPanel({llmStatus}: Props) {
+export function ChatPanel({llmStatus, isInSheet = false}: Props) {
   // Module-level store: history survives moving the chat between the sheet and the Operator view.
   const {messages, isSending} = useSyncExternalStore(subscribe, getChat);
   const setMessages = setChatMessages;
@@ -398,7 +398,7 @@ export function ChatPanel({llmStatus}: Props) {
       setMessages(list =>
         list.map(m => (m.id === id && m.sender === 'assistant' ? fn(m) : m)),
       ),
-    [],
+    [setMessages],
   );
 
   const submit = async (value: string) => {
@@ -457,7 +457,7 @@ export function ChatPanel({llmStatus}: Props) {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b px-4">
+      <div className={cn('flex h-12 shrink-0 items-center justify-between gap-2 border-b px-4', isInSheet && 'pr-12')}>
         <SectionTitle>LLM operator</SectionTitle>
         <div className="flex min-w-0 items-center gap-2">
           <Tooltip>

@@ -33,6 +33,13 @@ dependencies = [
     "openai>=1.0.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/anzonathan/Ant-Hill"
+Repository = "https://github.com/anzonathan/Ant-Hill"
+Issues = "https://github.com/anzonathan/Ant-Hill/issues"
+Documentation = "https://github.com/anzonathan/Ant-Hill/tree/main/docs"
+Changelog = "https://github.com/anzonathan/Ant-Hill/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
 mujoco = [
     "mujoco>=3.0.0,<3.2.0",  # 3.1.x has pre-built wheels

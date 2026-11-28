@@ -13,7 +13,7 @@ so a seed identifies an episode exactly. Levels:
 | `ood`      | clutter + a wall      | doors + 3 *random-walk* movers: a behaviour never used   |
 |            |                       | at the training levels, to test generalisation           |
 
-Splits: training uses seeds below `TEST_SEED_START`; `test_seeds(n)` returns the fixed
+Splits: training uses seeds below `TEST_SEED_START`; `held_out_seeds(n)` returns the fixed
 held-out seeds used for every reported result. Start and goal are at least
 `MIN_START_GOAL` metres apart along the static map and are kept clear of every moving
 obstacle's route, so no episode is lost before the robot moves.
@@ -61,7 +61,7 @@ class NavScenario:
         return self.schedule.static
 
 
-def test_seeds(n: int) -> list[int]:
+def held_out_seeds(n: int) -> list[int]:
     """The fixed held-out seeds (never used for training)."""
     return list(range(TEST_SEED_START, TEST_SEED_START + n))
 
@@ -200,7 +200,7 @@ def make_scenario(level: str, seed: int) -> NavScenario:
     keep = [start, goal]
 
     dynamic: list = []
-    for i, rect in enumerate(doors):
+    for rect in doors:
         dynamic.append(
             Door(rect=rect, closed_s=float(rng.uniform(5.0, 9.0)),
                  open_s=float(rng.uniform(5.0, 9.0)), phase_s=float(rng.uniform(0.0, 14.0)))
@@ -248,5 +248,5 @@ __all__ = [
     "TRAIN_LEVELS",
     "NavScenario",
     "make_scenario",
-    "test_seeds",
+    "held_out_seeds",
 ]

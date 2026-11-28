@@ -1,6 +1,7 @@
 # Anthill Architecture
 
-Anthill is the hardware-agnostic swarm framework in this repository. It separates
+Anthill is the hardware-agnostic swarm framework in this repository
+([github.com/anzonathan/Ant-Hill](https://github.com/anzonathan/Ant-Hill)). It separates
 orchestration, planning, control, and simulation behind small protocols so the same
 colony can run in pure NumPy (`sim2d`), MuJoCo (`mujoco`), Isaac Sim (`isaac`), or on
 real robots (`real`).
@@ -170,6 +171,16 @@ frontend (`web/` -> `anthill/web_dist/`) on `http://127.0.0.1:8000/`.
     (`_reachable_target`); farther ones are rejected with the nearest free point; targets
     another robot already holds are moved to the nearest free cell at least
     `2 × footprint + 0.1 m` away (`_spread_target`). The result text explains any change.
+- RL benchmark (`anthill.rl`, optional extra `rl`; full docs in `docs/RL_BENCHMARK.md`).
+  `dynamics` defines obstacles as pure functions of time, and `ObstacleSchedule.world_at(t)`
+  turns them into a `GridWorld`. `scenarios.make_scenario(level, seed)` is deterministic.
+  `nav_env.AnthillNavEnv` steps `Sim2DBackend` at 50 Hz under a 10 Hz control step, calling
+  `Sim2DBackend.update_obstacles` when obstacles change and `_push_out` when one lands on
+  the robot. The reward's `GeodesicField` is rebuilt only when the *route map* (no movers)
+  changes. `policies` gives every method the `act(obs, info)` interface (planners read the
+  privileged `info["world"]`). `evaluate` runs fixed held-out episodes and reports success,
+  SPL, collisions and decision time. Gymnasium is imported only by `anthill.rl` and
+  `anthill rl-eval`.
 - Keyboard teleop (`anthill.control.teleop`). `keys_to_drive` maps held keys to a `Drive`
   (fractions of top speed, so recordings do not depend on the embodiment); `PressTeleop`
   does the same for press-only MuJoCo key events. `LiveSim._drive` handles the

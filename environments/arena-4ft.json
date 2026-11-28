@@ -1,0 +1,11 @@
+{
+  "name": "4 ft x 4 ft arena",
+  "description": "Empty 4 ft (1.22 m) square floor on 5 cm cells. A MasterPi's centre can reach x, y in [0.15, 1.05] m.",
+  "world": {
+    "width": 1.22,
+    "height": 1.22,
+    "resolution": 0.05,
+    "circles": [],
+    "rects": []
+  }
+}

@@ -174,6 +174,36 @@ export type RobotModel = {
   description: string;
 };
 
+/** A saved environment: a named map to start sessions from (see anthill/environments.py). */
+export type Environment = {
+  id: string;
+  name: string;
+  description: string;
+  width: number;
+  height: number;
+  resolution: number;
+  obstacles: number;
+};
+
+/** Saved environments from `GET /api/environments`; `refresh()` re-reads after a save. */
+export function useEnvironments() {
+  const [environments, setEnvironments] = useState<Environment[]>([]);
+  const [version, setVersion] = useState(0);
+  useEffect(() => {
+    let isClosed = false;
+    fetch('/api/environments', {cache: 'no-store'})
+      .then(res => (res.ok ? (res.json() as Promise<{environments: Environment[]}>) : null))
+      .then(data => {
+        if (!isClosed && data) setEnvironments(data.environments);
+      })
+      .catch(() => {});
+    return () => {
+      isClosed = true;
+    };
+  }, [version]);
+  return {environments, refresh: () => setVersion(v => v + 1)};
+}
+
 /** Robot models from `GET /api/robot-models`; `refresh()` re-reads after an upload. */
 export function useRobotModels() {
   const [models, setModels] = useState<RobotModel[]>([]);
@@ -280,6 +310,7 @@ export type SessionAction =
   | 'save'
   | 'load'
   | 'new_session'
+  | 'save_environment'
   | 'cancel_edit';
 
 /** Runs a mission control (see anthill/session.py); rejects with the server's reason. */

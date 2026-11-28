@@ -1,45 +1,45 @@
 // Anthill web app: live sim2d view, browser map editor, replay, and LLM chat.
-// Three resizable panes (controls · stage · chat) built on shadcn/ui + react-resizable-panels.
+// Laid out like the shadcn dashboard-01 block: an ink sidebar with every Simulation view on
+// the left, a full-height operator chat on the right, and between them a stats strip, the map
+// card beside the active view, and the fleet table. A New mission dialog opens on startup.
 
-import {useEffect, useState} from 'react';
-import {
-  MessageSquare,
-  PanelLeftClose,
-  PanelLeftOpen,
-  PanelRightClose,
-  PanelRightOpen,
-} from 'lucide-react';
-import {useDefaultLayout, usePanelRef} from 'react-resizable-panels';
+import {useEffect, useState, type CSSProperties, type ReactNode} from 'react';
 
 import {AnthillMark} from '@/components/kit/anthill-mark';
-import {IconButton} from '@/components/kit/icon-button';
-import {StatusDot} from '@/components/kit/status-dot';
-import {ThemeToggle} from '@/components/kit/theme-toggle';
-import {ResizableHandle, ResizablePanel, ResizablePanelGroup} from '@/components/ui/resizable';
-import {Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger} from '@/components/ui/sheet';
-import {Tabs, TabsContent, TabsList, TabsTrigger} from '@/components/ui/tabs';
-import {useMediaQuery} from '@/hooks/use-media-query';
+import {Badge} from '@/components/ui/badge';
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from '@/components/ui/card';
+import {Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle} from '@/components/ui/sheet';
+import {SidebarInset, SidebarProvider} from '@/components/ui/sidebar';
+import {useIsMobile} from '@/hooks/use-mobile';
+import {VIEWS, type View} from '@/lib/views';
+import {cn} from '@/lib/utils';
 
 import {useLlmStatus, useSimState, useTasks} from './api';
+import {AppSidebar} from './components/app-sidebar';
 import {ChatPanel} from './components/ChatPanel';
+import {SiteHeader} from './components/dashboard-header';
 import {DrivePanel} from './components/DrivePanel';
 import {EditorPanel} from './components/EditorPanel';
+import {FleetTable} from './components/fleet-table';
+import {NewMissionDialog} from './components/new-mission-dialog';
 import {MissionsPanel} from './components/panels/MissionsPanel';
 import {ReplayPanel} from './components/panels/ReplayPanel';
 import {TimelinePanel} from './components/panels/TimelinePanel';
 import {SimCanvas} from './components/SimCanvas';
+import {StatStrip} from './components/stat-strip';
 import {TaskReplayPanel} from './components/TaskPanels';
 import {useEditor, worldAsState} from './editor';
 import {useReplay} from './replay';
 import {driveTarget, useKeyboardTeleop} from './teleop';
 import {useTaskReplay} from './taskReplay';
 import {statusLabel} from './taskStatus';
-
-type SideTab = 'run' | 'timeline' | 'mission' | 'drive';
-
-const TAB_CONTENT =
-  'scrollbar-thin min-h-0 flex-1 overflow-y-auto animate-in fade-in-0 duration-200';
-const HANDLE = 'transition-colors hover:bg-primary data-[separator=active]:bg-primary';
 
 function isTyping(target: EventTarget | null) {
   return (
@@ -48,13 +48,17 @@ function isTyping(target: EventTarget | null) {
   );
 }
 
-function panesStorage(): Storage | undefined {
+const CHAT_KEY = 'anthill.chat-open';
+function readChatOpen() {
   try {
-    return window.localStorage;
+    return localStorage.getItem(CHAT_KEY) !== '0';
   } catch {
-    return undefined;
+    return true;
   }
 }
+
+/** Height shared by the map card body and the view panel beside it. */
+const STAGE_HEIGHT = 'h-[clamp(340px,64vh,760px)]';
 
 export default function App() {
   const {state: live, isConnected} = useSimState();
@@ -64,10 +68,15 @@ export default function App() {
   const isEditing = editor.world !== null;
   const taskHistory = useTasks(!isEditing && live !== null);
   const [selectedTask, setSelectedTask] = useState<string | null>(null);
-  const [sideTab, setSideTab] = useState<SideTab>('run');
+  const [view, setView] = useState<View>('overview');
+  const isMobile = useIsMobile();
+  const [isChatOpen, setIsChatOpenState] = useState(readChatOpen);
+  const [isChatSheetOpen, setIsChatSheetOpen] = useState(false);
+  const [isNewMissionOpen, setIsNewMissionOpen] = useState(false);
+  const [hasAutoOpened, setHasAutoOpened] = useState(false);
   const [driveRobot, setDriveRobot] = useState<string | null>(null);
   const [isDriveOn, setIsDriveOn] = useState(false);
-  // Lives here, not in the Drive tab, so driving keeps working on other tabs.
+  // Lives here, not in the Drive view, so driving keeps working on other views.
   const teleop = useKeyboardTeleop(
     driveTarget(live, driveRobot),
     isDriveOn && live?.session !== undefined && !isEditing,
@@ -81,28 +90,55 @@ export default function App() {
   }
   const taskReplay = useTaskReplay(isEditing ? null : selectedTask);
   const isTaskReplay = !isEditing && selectedTask !== null;
-  const isMobile = useMediaQuery('(max-width: 768px)');
+  const session = live?.session ?? null;
 
-  // Pane sizes persist between visits; the header buttons fold panes with an ease.
-  const controlsRef = usePanelRef();
-  const chatRef = usePanelRef();
-  const [isControlsOpen, setIsControlsOpen] = useState(true);
-  const [isChatOpen, setIsChatOpen] = useState(true);
-  const layout = useDefaultLayout({id: 'anthill-panes', storage: panesStorage()});
+  // Open the New mission dialog once, as soon as the simulator answers (not while drawing).
+  // Real robots: the session is set by `anthill run --backend real` and cannot be replaced.
+  if (!hasAutoOpened && session && session.status !== 'editing') {
+    setHasAutoOpened(true);
+    if (session.config.backend !== 'real') setIsNewMissionOpen(true);
+  }
 
-  // Keyboard: editor shortcuts, and [ / ] to fold the side panes.
+  // Editing a map takes over; leaving it returns to the overview.
+  const [wasEditing, setWasEditing] = useState(isEditing);
+  if (isEditing !== wasEditing) {
+    setWasEditing(isEditing);
+    setView(isEditing ? 'editor' : 'overview');
+    if (isEditing) setIsNewMissionOpen(false);
+  }
+  const activeView: View = isEditing ? 'editor' : view;
+
+  const setIsChatOpen = (next: boolean) => {
+    setIsChatOpenState(next);
+    try {
+      localStorage.setItem(CHAT_KEY, next ? '1' : '0');
+    } catch {
+      /* storage unavailable */
+    }
+  };
+  const toggleChat = () => (isMobile ? setIsChatSheetOpen(o => !o) : setIsChatOpen(!isChatOpen));
+
+  const go = (next: View) => {
+    if (next !== 'replay') setSelectedTask(null);
+    setView(next);
+  };
+
+  // Keyboard: editor shortcuts, and ] for the operator chat (Cmd/Ctrl+B folds the sidebar).
   useEffect(() => {
-    const toggle = (ref: typeof controlsRef) => {
-      const panel = ref.current;
-      if (!panel) return;
-      if (panel.isCollapsed()) panel.expand();
-      else panel.collapse();
-    };
     const onKey = (ev: KeyboardEvent) => {
       if (isTyping(ev.target)) return;
-      if (!isMobile && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
-        if (ev.key === '[') return toggle(controlsRef);
-        if (ev.key === ']') return toggle(chatRef);
+      if (ev.key === ']' && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+        if (isMobile) setIsChatSheetOpen(o => !o);
+        else
+          setIsChatOpenState(o => {
+            try {
+              localStorage.setItem(CHAT_KEY, o ? '0' : '1');
+            } catch {
+              /* storage unavailable */
+            }
+            return !o;
+          });
+        return;
       }
       if (!isEditing) return;
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
@@ -114,14 +150,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isEditing, editor, isMobile, controlsRef, chatRef]);
-
-  const togglePane = (ref: typeof controlsRef) => {
-    const panel = ref.current;
-    if (!panel) return;
-    if (panel.isCollapsed()) panel.expand();
-    else panel.collapse();
-  };
+  }, [isEditing, editor, isMobile]);
 
   const taskFrame = isTaskReplay && live ? taskReplay.frame(live) : null;
   const shown = editor.world
@@ -136,191 +165,203 @@ export default function App() {
     : isTaskReplay
       ? `Task replay: ${selectedTask} · ${statusLabel(taskReplay.status)} · t = ${taskReplay.t.toFixed(1)} s`
       : shown
-        ? `${live?.session ? `${live.session.name} · ` : ''}Step ${shown.step} · ${done}/${tasks.length} tasks complete${replay.isActive ? ' · replay' : ''}${live?.session?.status === 'paused' ? ' · paused' : ''}`
+        ? `${session ? `${session.name} · ` : ''}Step ${shown.step} · ${done}/${tasks.length} tasks complete${replay.isActive ? ' · replay' : ''}${session?.status === 'paused' ? ' · paused' : ''}`
         : 'Waiting for simulation…';
 
-  const header = (
-    <header className="flex h-12 shrink-0 items-center gap-3 border-b bg-card px-3">
-      <div className="flex min-w-0 flex-1 items-center gap-2.5">
-        <AnthillMark className="size-6 [--logo-eyes:var(--card)]" />
-        <span className="text-lg leading-none font-bold tracking-[-0.06em]">ANTHILL</span>
-        <span className="mx-1 hidden h-4 w-px bg-border sm:block" />
-        <span className="hidden min-w-0 truncate font-mono text-xs text-muted-foreground tabular-nums sm:block">
-          {statusText}
-        </span>
-      </div>
-      <div className="flex items-center gap-1">
-        <span className="mr-2 flex items-center gap-2 font-mono text-[10px] tracking-wider text-muted-foreground uppercase">
-          <StatusDot
-            variant={isConnected ? 'success' : 'error'}
-            label={isConnected ? 'Connected to simulator' : 'Disconnected from simulator'}
-            isPulsing={!isConnected}
-          />
-          <span className="hidden md:inline">{isConnected ? 'Colony connected' : 'Reconnecting…'}</span>
-        </span>
-        <ThemeToggle />
-        {isMobile ? (
-          <Sheet>
-            <SheetTrigger asChild>
-              <IconButton label="Open chat">
-                <MessageSquare />
-              </IconButton>
-            </SheetTrigger>
-            <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-md">
-              <SheetHeader className="sr-only">
-                <SheetTitle>LLM operator</SheetTitle>
-              </SheetHeader>
-              <ChatPanel llmStatus={llmStatus} />
-            </SheetContent>
-          </Sheet>
-        ) : (
-          <>
-            <IconButton
-              label={isControlsOpen ? 'Hide controls' : 'Show controls'}
-              tooltip={`${isControlsOpen ? 'Hide' : 'Show'} controls ( [ )`}
-              onClick={() => togglePane(controlsRef)}
-            >
-              {isControlsOpen ? <PanelLeftClose /> : <PanelLeftOpen />}
-            </IconButton>
-            <IconButton
-              label={isChatOpen ? 'Hide chat' : 'Show chat'}
-              tooltip={`${isChatOpen ? 'Hide' : 'Show'} chat ( ] )`}
-              onClick={() => togglePane(chatRef)}
-            >
-              {isChatOpen ? <PanelRightClose /> : <PanelRightOpen />}
-            </IconButton>
-          </>
-        )}
-      </div>
-    </header>
-  );
+  const viewMeta = VIEWS.find(v => v.id === activeView) ?? VIEWS[0];
 
-  const controls = isEditing ? (
-    <EditorPanel editor={editor} isCancellable={live?.cancellable === true} />
-  ) : isTaskReplay ? (
-    <TaskReplayPanel replay={taskReplay} taskId={selectedTask} onClose={() => setSelectedTask(null)} />
-  ) : (
-    <Tabs
-      value={sideTab}
-      onValueChange={v => setSideTab(v as SideTab)}
-      className="flex h-full min-h-0 flex-col gap-0"
-    >
-      <div className="shrink-0 border-b px-3 py-2">
-        <TabsList className="grid w-full grid-cols-4">
-          <TabsTrigger value="run">Replay</TabsTrigger>
-          <TabsTrigger value="timeline">Timeline</TabsTrigger>
-          <TabsTrigger value="mission">Missions</TabsTrigger>
-          <TabsTrigger value="drive">Drive</TabsTrigger>
-        </TabsList>
-      </div>
-      <TabsContent value="run" className={TAB_CONTENT}>
-        <ReplayPanel
-          state={replay.current}
-          replay={replay}
-          tasks={taskHistory}
-          onSelectTask={id => setSelectedTask(id)}
-        />
-      </TabsContent>
-      <TabsContent value="timeline" className={TAB_CONTENT}>
-        <TimelinePanel session={live?.session ?? null} />
-      </TabsContent>
-      <TabsContent value="mission" className={TAB_CONTENT}>
-        <MissionsPanel session={live?.session ?? null} />
-      </TabsContent>
-      <TabsContent value="drive" className={TAB_CONTENT}>
-        <DrivePanel
-          state={live}
-          robot={driveRobot}
-          onRobotChange={setDriveRobot}
-          isEnabled={isDriveOn}
-          onEnabledChange={setIsDriveOn}
-          teleop={teleop}
-        />
-      </TabsContent>
-    </Tabs>
-  );
+  const panels: Record<Exclude<View, 'overview'>, ReactNode> = {
+    timeline: <TimelinePanel session={session} />,
+    missions: <MissionsPanel session={session} onNewMission={() => setIsNewMissionOpen(true)} />,
+    replay: isTaskReplay ? (
+      <TaskReplayPanel replay={taskReplay} taskId={selectedTask} onClose={() => setSelectedTask(null)} />
+    ) : (
+      <ReplayPanel replay={replay} tasks={taskHistory} onSelectTask={id => setSelectedTask(id)} />
+    ),
+    drive: (
+      <DrivePanel
+        state={live}
+        robot={driveRobot}
+        onRobotChange={setDriveRobot}
+        isEnabled={isDriveOn}
+        onEnabledChange={setIsDriveOn}
+        teleop={teleop}
+      />
+    ),
+    editor: <EditorPanel editor={editor} isCancellable={live?.cancellable === true} />,
+  };
+  const panel = activeView === 'overview' ? null : panels[activeView];
+  // These panels bring their own header / footer bars and scroll internally.
+  const isSelfFramed = activeView === 'editor' || (activeView === 'replay' && isTaskReplay);
 
-  const stage = shown ? (
-    <SimCanvas
-      state={shown}
-      editor={isEditing ? editor : null}
-      isLive={!isEditing && !isTaskReplay && !replay.isActive}
-      label={
-        isEditing
-          ? 'Map editor canvas'
-          : isTaskReplay
-            ? `Replay of task ${selectedTask}`
-            : 'Live simulation view'
-      }
-    />
-  ) : (
-    <div className="grid h-full place-items-center p-6">
-      <div className="max-w-sm text-center">
-        <AnthillMark className="mx-auto size-12 opacity-80 motion-safe:animate-pulse" />
-        <p className="mt-4 font-semibold">Waiting for the simulator</p>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Start a run with <code className="bg-muted px-1 font-mono text-xs">anthill run --web</code>{' '}
-          (or <code className="bg-muted px-1 font-mono text-xs">--draw</code> to edit the map first).
-        </p>
-      </div>
-    </div>
-  );
+  const mapTitle = isEditing
+    ? 'Map editor'
+    : isTaskReplay
+      ? `Task ${selectedTask}`
+      : replay.isActive
+        ? 'Replay'
+        : 'Live simulation';
+  const mapBadge = isEditing ? 'Drawing' : isTaskReplay || replay.isActive ? 'Replay' : 'Live';
 
-  if (isMobile) {
-    return (
-      <div className="flex h-dvh flex-col bg-background text-foreground">
-        {header}
-        <main className="relative min-h-0 flex-1 bg-background">{stage}</main>
-        <aside className="flex h-[48%] min-h-0 flex-col border-t bg-card">{controls}</aside>
-      </div>
-    );
-  }
+  const stage = (
+    <Card className="@container/card min-w-0 gap-4 pb-4">
+      <CardHeader>
+        <CardTitle>{mapTitle}</CardTitle>
+        <CardDescription className="truncate font-mono text-xs tabular-nums">{statusText}</CardDescription>
+        <CardAction>
+          <Badge
+            variant="outline"
+            className={cn(
+              'gap-1.5 font-mono text-[10px] tracking-wider uppercase',
+              mapBadge === 'Live' && 'border-[var(--status-completed)]',
+            )}
+          >
+            <span
+              className={cn(
+                'size-1.5',
+                mapBadge === 'Live' ? 'bg-[var(--status-completed)] motion-safe:animate-pulse' : 'bg-primary',
+              )}
+            />
+            {mapBadge}
+          </Badge>
+        </CardAction>
+      </CardHeader>
+      <CardContent className="px-2 sm:px-6">
+        <div className={cn('relative overflow-hidden border bg-background', STAGE_HEIGHT)}>
+          {shown ? (
+            <SimCanvas
+              state={shown}
+              editor={isEditing ? editor : null}
+              isLive={!isEditing && !isTaskReplay && !replay.isActive}
+              label={
+                isEditing ? 'Map editor canvas' : isTaskReplay ? `Replay of task ${selectedTask}` : 'Live simulation view'
+              }
+            />
+          ) : (
+            <div className="grid h-full place-items-center p-6">
+              <div className="max-w-sm text-center">
+                <AnthillMark className="mx-auto size-12 opacity-80 motion-safe:animate-pulse" />
+                <p className="mt-4 font-semibold">Waiting for the simulator</p>
+                <p className="mt-1 text-sm text-muted-foreground">
+                  Start a run with <code className="bg-muted px-1 font-mono text-xs">anthill run --web</code>{' '}
+                  (or <code className="bg-muted px-1 font-mono text-xs">--draw</code> to edit the map first).
+                </p>
+              </div>
+            </div>
+          )}
+        </div>
+      </CardContent>
+    </Card>
+  );
 
   return (
-    <div className="flex h-dvh flex-col bg-background text-foreground">
-      {header}
-      <ResizablePanelGroup
-        orientation="horizontal"
-        className="min-h-0 flex-1"
-        defaultLayout={layout.defaultLayout}
-        onLayoutChanged={layout.onLayoutChanged}
-      >
-        <ResizablePanel
-          id="controls"
-          panelRef={controlsRef}
-          defaultSize={300}
-          minSize={240}
-          maxSize={460}
-          collapsible
-          collapsedSize={0}
-          onResize={size => setIsControlsOpen(size.inPixels > 0)}
-          className="h-full bg-card"
+    <SidebarProvider
+      className="h-svh"
+      style={
+        {
+          '--sidebar-width': 'calc(var(--spacing) * 64)',
+          '--header-height': 'calc(var(--spacing) * 12)',
+        } as CSSProperties
+      }
+    >
+      <AppSidebar
+        variant="inset"
+        view={activeView}
+        onViewChange={go}
+        isEditing={isEditing}
+        session={session}
+        isConnected={isConnected}
+        llmStatus={llmStatus}
+        onNewSession={() => setIsNewMissionOpen(true)}
+        onToggleChat={toggleChat}
+        isChatOpen={isMobile ? isChatSheetOpen : isChatOpen}
+      />
+      <SidebarInset className="min-h-0 min-w-0 overflow-hidden">
+        <SiteHeader
+          title={viewMeta.title}
+          statusText={statusText}
+          session={session}
+          isChatOpen={isMobile ? isChatSheetOpen : isChatOpen}
+          onToggleChat={toggleChat}
+        />
+        <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto">
+          <div className="@container/main flex flex-col gap-4 py-4 md:gap-5 md:py-5">
+            <StatStrip state={shown} className="mx-4 lg:mx-6" />
+            <div
+              className={cn(
+                'grid gap-4 px-4 lg:px-6',
+                panel && '@3xl/main:grid-cols-[minmax(0,1fr)_minmax(280px,340px)] @6xl/main:grid-cols-[minmax(0,1fr)_minmax(320px,380px)]',
+              )}
+            >
+              {stage}
+              {panel && (
+                <Card key={activeView} className="min-h-0 gap-0 overflow-hidden py-0 animate-in fade-in-0 duration-200">
+                  {!isSelfFramed && (
+                    <CardHeader className="border-b px-4 py-3 [.border-b]:pb-3">
+                      <CardTitle className="text-sm">{viewMeta.title}</CardTitle>
+                      <CardDescription className="text-xs">{viewMeta.description}</CardDescription>
+                    </CardHeader>
+                  )}
+                  {/* Fills the row the map card sets; scrolls inside. Fixed height when stacked. */}
+                  <div className="relative h-[560px] min-h-0 flex-1 @3xl/main:h-auto">
+                    <div
+                      className={cn(
+                        'absolute inset-0',
+                        isSelfFramed ? 'flex flex-col' : 'scrollbar-thin overflow-y-auto',
+                      )}
+                    >
+                      {panel}
+                    </div>
+                  </div>
+                </Card>
+              )}
+            </div>
+            <FleetTable
+              state={shown}
+              tasks={taskHistory}
+              onSelectTask={id => {
+                setSelectedTask(id);
+                setView('replay');
+              }}
+              onDrive={robot => {
+                setDriveRobot(robot);
+                go('drive');
+              }}
+            />
+          </div>
+        </div>
+      </SidebarInset>
+
+      {/* Operator chat: full height on the right, mirroring the sidebar. */}
+      {!isMobile && (
+        <aside
+          aria-label="Operator chat"
+          aria-hidden={!isChatOpen}
+          inert={!isChatOpen}
+          className={cn(
+            'dark h-svh shrink-0 overflow-hidden bg-brand-ink text-foreground transition-[width] duration-200 ease-out motion-reduce:transition-none dark:bg-sidebar',
+            isChatOpen ? 'w-[360px] xl:w-[400px]' : 'w-0',
+          )}
         >
-          <aside aria-label="Controls" className="flex h-full min-w-0 flex-col">
-            {controls}
-          </aside>
-        </ResizablePanel>
-        <ResizableHandle className={HANDLE} />
-        <ResizablePanel id="stage" minSize={320} className="h-full">
-          <main className="relative h-full bg-background">{stage}</main>
-        </ResizablePanel>
-        <ResizableHandle className={HANDLE} />
-        <ResizablePanel
-          id="chat"
-          panelRef={chatRef}
-          defaultSize={360}
-          minSize={280}
-          maxSize={600}
-          collapsible
-          collapsedSize={0}
-          onResize={size => setIsChatOpen(size.inPixels > 0)}
-          className="h-full bg-card"
-        >
-          <aside aria-label="LLM operator" className="flex h-full min-w-0 flex-col">
+          <div className="flex h-full w-[360px] flex-col xl:w-[400px]">
             <ChatPanel llmStatus={llmStatus} />
-          </aside>
-        </ResizablePanel>
-      </ResizablePanelGroup>
-    </div>
+          </div>
+        </aside>
+      )}
+
+      {isMobile && (
+        <Sheet open={isChatSheetOpen} onOpenChange={setIsChatSheetOpen}>
+          <SheetContent side="right" className="dark w-full gap-0 bg-brand-ink p-0 text-foreground sm:max-w-md">
+            <SheetHeader className="sr-only">
+              <SheetTitle>Operator</SheetTitle>
+              <SheetDescription>Command the swarm in plain words.</SheetDescription>
+            </SheetHeader>
+            <ChatPanel llmStatus={llmStatus} isInSheet />
+          </SheetContent>
+        </Sheet>
+      )}
+
+      <NewMissionDialog open={isNewMissionOpen} onOpenChange={setIsNewMissionOpen} session={session} />
+    </SidebarProvider>
   );
 }

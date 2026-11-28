@@ -2,36 +2,88 @@
 
 **Anthill** is an open-source Python framework for hardware-agnostic robot swarms coordinated by an LLM orchestrator (`Queen`), executing classical or VLA/WAM `Skill` policies across unified `sim2d` (pure NumPy), `mujoco` (3D physics), and `isaac` (`anthill.adapters.isaac_sim`) backends.
 
+**Repository:** [github.com/anzonathan/Ant-Hill](https://github.com/anzonathan/Ant-Hill) ·
+[Issues](https://github.com/anzonathan/Ant-Hill/issues) · [Contributing](CONTRIBUTING.md)
+
 ## Anthill Installation (`uv`)
 
+Works on macOS (Intel and Apple Silicon), Linux (x86-64 and ARM64) and Windows (x86-64).
+The project pins **Python 3.12** in `.python-version`; `uv` downloads it if needed. Do not
+use 3.13 or newer: the pinned MuJoCo (3.1.x) only ships prebuilt packages for 3.10–3.12,
+and without one `uv sync --extra mujoco` tries to compile MuJoCo from source and fails.
+
+**1. Install the tools**
+
+| Tool | macOS / Linux | Windows (PowerShell) |
+|---|---|---|
+| [uv](https://docs.astral.sh/uv/) | `curl -LsSf https://astral.sh/uv/install.sh \| sh` | `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 \| iex"` |
+| Node 20+ and pnpm 10 (web app only) | [nodejs.org](https://nodejs.org), then `npm install -g pnpm` | same |
+| [Ollama](https://ollama.com/download) (local LLM chat, optional) | installer from the site | installer from the site |
+
+**2. Get the code**
+
 ```bash
-# Core + dev tooling (sim2d only, no GPU or MuJoCo required)
-uv sync --dev
-
-# Optional 3D MuJoCo backend
-uv sync --dev --extra mujoco
-# Open the LeKiwi demo in the MuJoCo viewer (on macOS the viewer needs mjpython, not python)
-uv run mjpython examples/mujoco_lekiwi_demo.py
-# If mjpython fails with "Library not loaded: @rpath/libpython3.12.dylib" (uv-managed
-# Python keeps libpython outside the venv), link it into the venv once:
-ln -sf "$(uv run python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')/libpython3.12.dylib" .venv/
-# `anthill run` and the web app run sim2d or MuJoCo (`--backend mujoco`, or pick it in the
-# Mission tab). On macOS, start with mjpython to also get the MuJoCo 3D window:
-#   uv run mjpython -m anthill.cli run --web --llm
-# After moving or renaming the project folder, the venv's scripts (mjpython, pytest) keep
-# the old path: run `deactivate`, then `uv sync --dev --extra mujoco --reinstall`.
-
-# LLM chat (`--web --llm`) and LLMQueen need no extra: `openai` is a core dependency.
-# Default: Ollama at http://localhost:11434 with ibm/granite4:3b (ollama pull ibm/granite4:3b).
-# Override with LLM_PROVIDER / LLM_MODEL / LLM_BASE_URL / LLM_API_KEY.
-# LLM_REASONING_EFFORT=none (default) turns off thinking on Qwen3-style models;
-# set low / medium / high to turn it back on, or default to leave it to the model.
-
-# Run lint, typecheck, and tests
-uv run ruff check .
-uv run mypy anthill
-uv run pytest
+git clone https://github.com/anzonathan/Ant-Hill.git
+cd Ant-Hill
 ```
+
+**3. Install Anthill** (same commands on every OS)
+
+```bash
+uv sync --dev                                   # core: sim2d, web server, LLM chat
+uv sync --dev --extra mujoco                    # + MuJoCo 3D physics
+uv sync --dev --extra mujoco --extra rl         # + RL benchmark (gymnasium)
+pnpm -C web install && pnpm -C web build        # web app frontend (once, and after changes)
+```
+
+Each `uv sync` installs exactly the extras you list, so repeat every extra you want (for
+example, `--extra rl` alone removes MuJoCo).
+
+**4. Check it**
+
+```bash
+uv run pytest
+uv run anthill run --web                        # opens the web app on http://127.0.0.1:8000
+```
+
+**MuJoCo 3D window: one platform difference.** On macOS, MuJoCo's viewer only opens under
+`mjpython`; on Linux and Windows, plain Python opens it.
+
+| | macOS | Linux and Windows |
+|---|---|---|
+| Web app with the MuJoCo window | `uv run mjpython -m anthill.cli run --web --llm` | `uv run anthill run --web --llm` |
+| LeKiwi demo | `uv run mjpython examples/mujoco_lekiwi_demo.py` | `uv run python examples/mujoco_lekiwi_demo.py` |
+| Keyboard teleop demo | `uv run mjpython examples/mujoco_teleop.py` | `uv run python examples/mujoco_teleop.py` |
+
+Without the window (plain `python` on macOS, or `--no-mujoco-window`), MuJoCo sessions
+still run; you see them on the web canvas.
+
+Platform notes:
+
+- **macOS:** if `mjpython` fails with `Library not loaded: @rpath/libpython3.12.dylib`,
+  link the library into the venv once:
+  `ln -sf "$(uv run python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')/libpython3.12.dylib" .venv/`
+- **Linux:** the MuJoCo window needs a desktop session and OpenGL. On Ubuntu or Debian, if
+  it fails to open, install Mesa: `sudo apt install libgl1 libglx-mesa0`. On a headless
+  server, physics, tests and the RL benchmark need no display; use `--no-mujoco-window`.
+- **Windows:** use PowerShell or Windows Terminal. Multi-line commands in this README use
+  bash's trailing `\`; in PowerShell put the command on one line or use a backtick (`` ` ``).
+  Robot models whose meshes sit in a `meshes/` subfolder work without Developer Mode
+  (Anthill copies the meshes when Windows refuses symlinks).
+- **Training with PyTorch** (`docs/RL_BENCHMARK.md` §9): Linux, Windows and Apple Silicon
+  get current PyTorch builds; Intel Macs stop at PyTorch 2.2.x.
+- **After moving or renaming the project folder,** the venv's scripts (`mjpython`, `pytest`)
+  keep the old path: run `deactivate`, then `uv sync --dev --extra mujoco --reinstall`.
+
+**LLM chat** (`--web --llm`, and `LLMQueen`) needs no extra: `openai` is a core dependency.
+Default: Ollama at `http://localhost:11434` with `ibm/granite4:3b`
+(`ollama pull ibm/granite4:3b`). Override with `LLM_PROVIDER`, `LLM_MODEL`,
+`LLM_BASE_URL` and `LLM_API_KEY` (any OpenAI-compatible endpoint). `LLM_REASONING_EFFORT=none`
+(default) turns off thinking on Qwen3-style models; set `low` / `medium` / `high` to turn it
+back on, or `default` to leave it to the model. On Windows, set variables with
+`$env:LLM_MODEL = "qwen3:1.7b"` instead of `export LLM_MODEL=qwen3:1.7b`.
+
+**Lint, typecheck, test:** `uv run ruff check .`, `uv run mypy anthill`, `uv run pytest`.
 
 ## Web App (FastAPI + React)
 
@@ -118,6 +170,66 @@ Map editor (`--draw`, implies `--web`): pick **Wall** (drag a rectangle), **Obst
 **Save map** downloads JSON you can reuse with `--obstacle-file`, and the **Load map**
 file picker opens one. **Start run** sends the map to the simulator and begins the run.
 `--random-obstacles` and `--obstacle-file` seed the editor with a starting map.
+
+## Real Robots (Hiwonder MasterPi)
+
+The laptop runs everything (web app, LLM Queen, A* planning, skills). Each robot runs only
+a small UDP bridge, `deploy/masterpi/masterpi_server.py`: `{"v", "w"}` velocity commands
+on port 9100, ultrasonic range and battery in the reply, MJPEG camera on port 8081, and a
+0.5 s watchdog that stops the wheels when commands stop.
+
+```bash
+# Once per robot: passwordless SSH (a dedicated key without a passphrase)
+ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519_masterpi
+ssh-copy-id -i ~/.ssh/id_ed25519_masterpi.pub pi@<robot-ip>
+
+# Install the bridge as a boot service on every robot and check each one (wheels stay still)
+deploy/deploy_swarm.sh <robot-ip> [<robot-ip> ...]
+deploy/deploy_swarm.sh --check <robot-ip> ...        # health check only
+
+# Drive them: one --robot per physical robot
+uv run anthill run --backend real --web --llm --grid 4 3 --robot <ip-1> --robot <ip-2>
+```
+
+- Robots start with no goals. Robot `i` is assumed to start in the bottom-left corner, at
+  (0.275, 0.275), (0.275, 0.625), … m for a MasterPi on 5 cm cells (the terminal prints them), facing +x on the map: put it there before
+  starting. Then use chat ("move ant_0 to 1, 0.275") or the Drive panel.
+- Small arenas need a finer grid: a 4 ft × 4 ft floor is the saved environment
+  `--environment arena-4ft` (1.22 m on 5 cm cells; the default 0.25 m cells leave no room
+  to plan).
+  A MasterPi (6 × 8 in body, 13 cm turning radius) can then put its centre anywhere in
+  x, y ∈ [0.15, 1.05] m.
+- Localization is dead-reckoning from the commanded velocity (`RealBackend` in
+  `anthill/backends/real.py`), so it drifts over a few metres. Calibrate each robot once
+  (and again after changing its power supply): stop `anthill run`, then
+  `uv run python deploy/calibrate.py <robot-ip>`. It checks the turn direction, drives
+  45 cm and spins once, asks what you measured, and saves `calibration.json`, which
+  `anthill run --backend real` loads automatically (`--calibration PATH` to override). Make `--grid` match the real floor area.
+- The bridge drives forward and turn only, so robots are planned as differential drive at
+  ≤ 0.3 m/s. Forward motion is cut when the sonar reads under 12 cm.
+- Rewind, mission load, and new-session are disabled on hardware (a replay would drive
+  the robots). Ctrl+C sends stop commands; the watchdog is the backstop.
+- The installer disables Hiwonder's own app (`masterpi.service`). To get it back:
+  `sudo systemctl disable --now anthill-bridge && sudo systemctl enable --now masterpi`.
+- For a swarm, all robots and the laptop must be on one Wi-Fi network. Switch each robot
+  from its own hotspot to your router by setting `HW_WIFI_MODE = 2`, `HW_WIFI_STA_SSID`, and
+  `HW_WIFI_STA_PASSWORD` in `/boot/hiwonder_wifi_conf.py` on the robot, then reboot. Its IP
+  then comes from your router. Keep a monitor and keyboard handy in case it doesn't join
+  (Hiwonder's script gives up after `HW_WIFI_TIMEOUT`, 30 s).
+
+## Environments
+
+An environment is a saved map: its size, grid resolution, and obstacles. They live as JSON
+files in `environments/` (`arena-4ft`, a 4 ft × 4 ft floor, ships with the repo).
+
+- In the web app's **New mission** dialog, pick **World → Map → Saved** and choose one. Under
+  **Save the current map**, name the map you are on to keep it as a new environment.
+- From the command line: `uv run anthill run --web --environment arena-4ft --embodiment masterpi`.
+- A map downloaded with the editor's **Save map** button also works: drop it in
+  `environments/`.
+
+The **Hiwonder MasterPi** model (6 × 8 in body, 13 cm turning radius) is listed under
+**Robots** even without its URDF; the 2D view draws its footprint.
 
 ## Task Replay
 
@@ -214,6 +326,37 @@ lose their folders, because MuJoCo's URDF loader finds meshes by file name.
 
 Building a scene compiles each URDF once (cached), so 4 LeKiwi robots start in about
 3.5 s; a 50 Hz tick then takes about 3–7 ms on an Intel i7-7700HQ.
+
+## RL Benchmark: Navigation Among Changing Obstacles
+
+`anthill.rl` is a Gymnasium environment plus an evaluation harness for testing motion
+planners, RL policies and VLAs on point-to-goal navigation while obstacles patrol, wander,
+open and close (doors), pop up on the route, or vanish. Full documentation:
+[docs/RL_BENCHMARK.md](docs/RL_BENCHMARK.md).
+
+```bash
+uv sync --dev --extra mujoco --extra rl     # gymnasium is optional
+uv run anthill rl-eval                       # A*, RRT*, straight-line on 4 levels x 10 held-out seeds
+uv run anthill rl-eval --policies astar,rrt_star,aco,straight,random \
+    --levels static,movers,doors,hard,ood --episodes 50 --out results/rl/run-01
+```
+
+- **Levels:** `static`, `movers`, `doors`, `hard` (training levels) and `ood` (random-walk
+  movers, never trained on). Training uses scenario seeds below 10000; reports use the fixed
+  held-out seeds from 10000 up.
+- **Environment:** `Anthill/DynamicNav-v0`.
+  - observation: lidar, a 24 × 24 local occupancy map, goal in the robot frame, heading, velocity
+  - action: `(forward, left, turn)` in [−1, 1], the same command the keyboard sends
+  - reward: progress along the *path* distance to the goal, a success bonus, a collision
+    penalty and a time cost
+- **One interface:** `policy.act(obs, info)`. Planner baselines (A\*, RRT\*, ACO, with or
+  without replanning), straight-line, random, and `CallablePolicy` for a trained model or a VLA.
+- **Metrics:** success (Wilson 95 % CI), SPL, collisions per episode, time to goal, decision
+  time per step, replans.
+
+First baselines (10 seeds per level): every planner reaches the goal, but all collide
+0.3–2.4 times per episode with moving obstacles. A\* without replanning drops to 50 % on
+`hard` (pop-ups), and ACO's worst decisions take about 0.6 s against a 0.1 s control step.
 
 ## Keyboard Control
 
@@ -408,3 +551,6 @@ print(metrics.success_rate, metrics.makespan)
 ## Docs
 
 - [Anthill Architecture](docs/ANTHILL_ARCHITECTURE.md)
+- [RL benchmark: navigation among changing obstacles](docs/RL_BENCHMARK.md)
+- [Research notes](docs/research/README.md)
+- [Contributing](CONTRIBUTING.md) · [Issues](https://github.com/anzonathan/Ant-Hill/issues) · [Source](https://github.com/anzonathan/Ant-Hill)

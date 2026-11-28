@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Drive robots in MuJoCo with the keyboard.
 
-Usage (macOS needs mjpython for the viewer window):
+Usage (macOS needs mjpython for the viewer window; Linux and Windows use plain python):
 
-    uv run mjpython examples/mujoco_teleop.py                 # 2 LeKiwi robots
+    uv run mjpython examples/mujoco_teleop.py                 # macOS, 2 LeKiwi robots
+    uv run python examples/mujoco_teleop.py                   # Linux / Windows
     uv run mjpython examples/mujoco_teleop.py --robots 3
     uv run mjpython examples/mujoco_teleop.py --embodiment point
 

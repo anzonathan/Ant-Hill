@@ -69,7 +69,7 @@ class RewardConfig:
     time: float = -0.01  # per control step
 
 
-class AnthillNavEnv(gym.Env[dict[str, np.ndarray], np.ndarray]):
+class AnthillNavEnv(gym.Env[dict[str, Any], np.ndarray]):
     """Point-to-goal navigation among changing obstacles (one robot)."""
 
     metadata = {"render_modes": ["rgb_array"], "render_fps": 10}
@@ -105,7 +105,7 @@ class AnthillNavEnv(gym.Env[dict[str, np.ndarray], np.ndarray]):
         self.embodiment = make_point_robot()
 
         n = local_map_cells
-        self.observation_space = spaces.Dict(
+        self.observation_space: spaces.Dict = spaces.Dict(  # type: ignore[assignment]
             {
                 "lidar": spaces.Box(0.0, 1.0, (num_rays,), np.float32),
                 "local_map": spaces.Box(0.0, 1.0, (1, n, n), np.float32),
@@ -116,8 +116,11 @@ class AnthillNavEnv(gym.Env[dict[str, np.ndarray], np.ndarray]):
         )
         self.action_space = spaces.Box(-1.0, 1.0, (3,), np.float32)
 
+        # "slide": on contact the robot keeps the motion along the obstacle's surface, as
+        # a real robot scraping a wall would. ("stop" froze it for good when a tracker
+        # grazed a door jamb.) Contacts still count as collisions.
         self.backend = Sim2DBackend(
-            num_rays=num_rays, max_range=lidar_range, collision_mode="stop"
+            num_rays=num_rays, max_range=lidar_range, collision_mode="slide"
         )
         self.scenario: NavScenario | None = None
         self.field: GeodesicField | None = None
@@ -210,8 +213,8 @@ class AnthillNavEnv(gym.Env[dict[str, np.ndarray], np.ndarray]):
     def _push_out(self) -> bool:
         """If an obstacle appeared on the robot (door closing, mover), shove it clear.
 
-        Without this the robot overlaps the obstacle, every move still overlaps, and the
-        'stop' collision mode freezes it for the rest of the episode.
+        Without this the robot overlaps the obstacle and every move still overlaps, so the
+        collision handling holds it in place for the rest of the episode.
         """
         assert self.world is not None
         pose = self.backend.get_state(ROBOT).pose

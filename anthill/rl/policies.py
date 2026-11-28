@@ -145,7 +145,8 @@ class PlannerPolicy:
         if not self.path:
             return np.zeros(3, np.float32)
         pose = info["pose"]
-        while self.wp < len(self.path) - 1 and math.dist(self.path[self.wp], pose[:2]) < self.lookahead:
+        last = len(self.path) - 1
+        while self.wp < last and math.dist(self.path[self.wp], pose[:2]) < self.lookahead:
             self.wp += 1
         return _drive_towards(pose, self.path[self.wp], self.speed, self.lookahead)
 
@@ -166,7 +167,8 @@ class StraightLinePolicy:
         if dist < 1e-9:
             return np.zeros(3, np.float32)
         v = self.speed * min(1.0, dist / 0.35)
-        return np.array([v * bx / dist, v * by / dist, 0.8 * math.atan2(by, bx) / math.pi], np.float32)
+        turn = 0.8 * math.atan2(by, bx) / math.pi
+        return np.array([v * bx / dist, v * by / dist, turn], np.float32)
 
 
 class RandomPolicy:

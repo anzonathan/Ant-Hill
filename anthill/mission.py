@@ -50,6 +50,10 @@ class SessionConfig:
     collision_mode: str = "slide"
     # "sim2d" (kinematic, fast) or "mujoco" (3D physics). Older missions omit it.
     backend: str = "sim2d"
+    # backend "real": one bridge address ("host" or "host:port") per physical robot.
+    robots: list[str] = field(default_factory=list)
+    # backend "real": per-robot calibration keyed by "host:port" (see calibration.json).
+    calibration: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -65,6 +69,8 @@ class SessionConfig:
                 goal_tol=float(data.get("goal_tol", 0.15)),
                 collision_mode=str(data.get("collision_mode", "slide")),
                 backend=str(data.get("backend", "sim2d")),
+                robots=[str(r) for r in data.get("robots", [])],
+                calibration={str(k): dict(v) for k, v in data.get("calibration", {}).items()},
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"malformed session config: {exc}") from exc

@@ -99,6 +99,9 @@ class _Robot:
     carrying: str | None = None
     joint_qpos: dict[str, int] = field(default_factory=dict)
     joint_dof: dict[str, int] = field(default_factory=dict)
+    # Arm/gripper joint -> angle it is held at. The arm has no actuators, so without
+    # this hold its links fall under gravity and swing as the base moves.
+    joint_hold: dict[str, float] = field(default_factory=dict)
 
 
 class MuJoCoBackend:
@@ -194,6 +197,7 @@ class MuJoCoBackend:
             )
             robot.joint_qpos.clear()
             robot.joint_dof.clear()
+            robot.joint_hold.clear()
             joints = (
                 *robot.embodiment.joint_map.wheel_joints,
                 *robot.embodiment.joint_map.arm_joints,
@@ -203,6 +207,12 @@ class MuJoCoBackend:
                 joint = self.model.joint(f"{robot.sanitized}_{xml_name(joint_name)}")
                 robot.joint_qpos[joint_name] = int(np.atleast_1d(joint.qposadr)[0])
                 robot.joint_dof[joint_name] = int(np.atleast_1d(joint.dofadr)[0])
+            held = (
+                *robot.embodiment.joint_map.arm_joints,
+                *robot.embodiment.joint_map.gripper_joints,
+            )
+            for joint_name in held:
+                robot.joint_hold[joint_name] = float(self.data.qpos[robot.joint_qpos[joint_name]])
 
             base_geom = mujoco.mj_name2id(
                 self.model, mujoco.mjtObj.mjOBJ_GEOM, f"{robot.sanitized}_base"
@@ -277,15 +287,27 @@ class MuJoCoBackend:
                 )
                 if cmd.arm_positions:
                     for joint_name, value in cmd.arm_positions.items():
-                        adr = robot.joint_qpos.get(joint_name)
-                        if adr is not None:
-                            self.data.qpos[adr] = float(value)
+                        if joint_name in robot.joint_hold:
+                            robot.joint_hold[joint_name] = float(value)
                 if cmd.gripper is not None:
                     for joint_name in robot.embodiment.joint_map.gripper_joints:
-                        adr = robot.joint_qpos.get(joint_name)
-                        if adr is not None:
-                            self.data.qpos[adr] = float(cmd.gripper)
+                        if joint_name in robot.joint_hold:
+                            robot.joint_hold[joint_name] = float(cmd.gripper)
+            self._hold_joints()
             mujoco.mj_step(self.model, self.data)
+        self._hold_joints()
+
+    def _hold_joints(self) -> None:
+        """Pin every arm/gripper joint at its held angle with zero velocity.
+
+        The joints are passive hinges (no actuators), so this kinematic hold is what
+        keeps the arm rigid while the base drives. Commands move the held angle.
+        """
+        assert self.data is not None
+        for robot in self._robots.values():
+            for joint_name, angle in robot.joint_hold.items():
+                self.data.qpos[robot.joint_qpos[joint_name]] = angle
+                self.data.qvel[robot.joint_dof[joint_name]] = 0.0
 
     def get_state(self, name: str) -> AntState:
         """Return base pose and joint state for robot `name`."""

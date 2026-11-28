@@ -81,7 +81,7 @@ export type SessionView = {
   saved_file: string | null;
   is_dirty: boolean;
   notice: string | null;
-  config: {agents: number; embodiment: string; seed: number; backend?: 'sim2d' | 'mujoco'};
+  config: {agents: number; embodiment: string; seed: number; backend?: 'sim2d' | 'mujoco' | 'real'};
 };
 
 export type MissionSummary = {

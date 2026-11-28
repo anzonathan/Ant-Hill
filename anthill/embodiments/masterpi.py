@@ -44,7 +44,9 @@ def make_masterpi(
         max_angular_speed=2.0,
         max_linear_accel=3.0,
         max_angular_accel=6.5,
-        footprint_radius=0.17,
+        # Measured body: 6 x 8 in (15.2 x 20.3 cm). The circle that covers it while turning
+        # in place has the half-diagonal as radius: sqrt(7.6^2 + 10.2^2) = 12.7 cm.
+        footprint_radius=0.13,
         urdf_path=str(urdf_candidate),
         mjcf_path=str(mjcf_candidate) if mjcf_candidate.exists() else None,
         joint_map=JointMap(

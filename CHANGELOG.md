@@ -4,6 +4,17 @@
 
 ### Fixed
 
+- **LeKiwi arm falling and swinging in MuJoCo** (`anthill/backends/mujoco_backend.py`). The
+  arm and gripper joints are passive hinges with no actuators. Commands set them only on
+  steps that included `arm_positions`, so gravity and base motion swung them freely: up
+  to 16 rad of drift over 10 s of driving. The backend now holds each arm and gripper
+  joint at a target angle with zero velocity on every physics substep (`_hold_joints`).
+  Targets start at the spawn pose, and `arm_positions` / `gripper` commands move them.
+  Drift is now 0.0 rad, and commanded angles are still reached.
+- **MuJoCo name prefixing** (`anthill/backends/mjcf.py`). `_prefix_element_names` skipped
+  names that start with the robot name, so a robot named `a` left `arm_shoulder_pan`
+  unprefixed and failed to spawn (`KeyError: Invalid name 'a_arm_shoulder_pan'`). It now
+  checks for `"<prefix>_"`.
 - **MuJoCo range scans** (`MuJoCoBackend.get_observation`, `anthill/backends/mujoco_backend.py`).
   It had three bugs:
   - It crashed with `mj_ray(): incompatible function arguments`, because the call left

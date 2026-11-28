@@ -16,6 +16,7 @@ The React frontend lives in `web/` and is built into `anthill/web_dist/`
                           checkpoint, delete_checkpoint, rename, save, load,
                           new_session, cancel_edit); see anthill.session.MissionRunner
     GET  /api/missions    saved missions in the mission folder
+    GET  /api/environments  saved environments (named maps) to start sessions from
     GET  /api/missions/{file}  one saved mission file (download)
     WS   /api/ws          pushes every new snapshot as JSON
 
@@ -42,6 +43,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from anthill.control.teleop import keys_to_drive
+from anthill.environments import DEFAULT_ENVIRONMENT_DIR, list_environments
 from anthill.mission import DEFAULT_MISSION_DIR, list_missions, resolve_mission_file
 from anthill.task_history import TaskHistory
 from anthill.worlds.builder import world_from_dict, world_to_dict
@@ -165,6 +167,7 @@ class SimHub:
         self._teleop: dict[str, tuple[dict[str, float], float]] = {}
         self._teleop_lock = threading.Lock()
         self.mission_dir = Path(DEFAULT_MISSION_DIR)
+        self.environment_dir = Path(DEFAULT_ENVIRONMENT_DIR)
         # Set by the run loop; serves per-task replay data.
         self.task_history: TaskHistory | None = None
 
@@ -543,6 +546,16 @@ def create_app(hub: SimHub, web_dist: Path | None = None) -> FastAPI:
     def missions() -> JSONResponse:
         return JSONResponse(
             {"missions": list_missions(hub.mission_dir), "folder": str(hub.mission_dir)},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/environments")
+    def environments() -> JSONResponse:
+        return JSONResponse(
+            {
+                "environments": list_environments(hub.environment_dir),
+                "folder": str(hub.environment_dir),
+            },
             headers={"Cache-Control": "no-store"},
         )
 

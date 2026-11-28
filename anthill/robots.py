@@ -55,12 +55,16 @@ PROFILES: dict[str, tuple[str, str, tuple[str, ...], Callable[[Path], Embodiment
         lambda d: make_lekiwi(asset_dir=d),
     ),
     "masterpi": (
-        "Hiwonder MasterPi (mecanum base + arm)",
+        "Hiwonder MasterPi (6 × 8 in, mecanum base + arm)",
         "masterpi",
         ("masterpi.urdf", "masterpi.xml"),
         lambda d: make_masterpi(asset_dir=d),
     ),
 }
+
+# Profiles whose measured footprint is enough without a mesh: listed even when their URDF is
+# missing (sim2d draws a circle; MuJoCo uses a placeholder body).
+NO_MESH_OK = {"masterpi"}
 
 GENERIC_LINEAR_SPEED = 0.5  # m/s; conservative, a URDF does not say how fast a robot is
 GENERIC_ANGULAR_SPEED = 1.5  # rad/s
@@ -115,6 +119,18 @@ def list_models(asset_root: Path = ASSET_ROOT) -> list[RobotModel]:
                     kind="profile",
                     path=str(found),
                     description="Tuned profile: drive, speeds and footprint set by hand",
+                )
+            )
+        elif key in NO_MESH_OK:
+            models.append(
+                RobotModel(
+                    id=key,
+                    label=label,
+                    kind="profile",
+                    description=(
+                        "Measured footprint and speeds, no mesh: 2D draws its footprint "
+                        f"circle; add the URDF to {asset_root / folder}/ for MuJoCo"
+                    ),
                 )
             )
     if asset_root.is_dir():
@@ -201,7 +217,7 @@ def make_embodiment(model_id: str, asset_root: Path = ASSET_ROOT) -> Embodiment:
         return BUILTIN[model_id][1]()
     if model_id in PROFILES:
         _, folder, names, factory = PROFILES[model_id]
-        if _profile_file(asset_root, folder, names) is None:
+        if _profile_file(asset_root, folder, names) is None and model_id not in NO_MESH_OK:
             raise ValueError(
                 f"robot model '{model_id}' needs its URDF in {asset_root / folder}/"
             )

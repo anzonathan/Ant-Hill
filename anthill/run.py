@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from anthill.backends.sim2d import CollisionMode
 from anthill.chat import get_llm_model, make_llm_chat_handler
@@ -52,6 +52,10 @@ class RunConfig:
     mission: str | None = None
     # Where the mission panel saves and lists missions.
     mission_dir: str = DEFAULT_MISSION_DIR
+    # backend "real": one MasterPi bridge address ("host" or "host:port") per robot.
+    robots: list[str] = field(default_factory=list)
+    # backend "real": per-robot calibration keyed by "host:port" (calibration.json).
+    calibration: dict[str, dict] = field(default_factory=dict)
 
 
 def run_swarm(cfg: RunConfig, world: GridWorld | None = None) -> dict:
@@ -65,8 +69,15 @@ def run_swarm(cfg: RunConfig, world: GridWorld | None = None) -> dict:
     With `cfg.draw`, the web viewer opens in map-editor mode first (implies `cfg.web`);
     the run starts once the user presses "Start run" in the browser.
     """
-    if cfg.backend not in ("sim2d", "mujoco"):
-        raise ValueError("`run_swarm` supports the 'sim2d' and 'mujoco' backends.")
+    if cfg.backend not in ("sim2d", "mujoco", "real"):
+        raise ValueError("`run_swarm` supports the 'sim2d', 'mujoco', and 'real' backends.")
+    if cfg.backend == "real":
+        if not (cfg.web or cfg.draw):
+            raise ValueError("the real backend runs in the web app: add --web")
+        if not cfg.robots:
+            raise ValueError("the real backend needs one --robot HOST per physical robot")
+        cfg.realtime = True  # robots move in wall-clock time
+        cfg.agents = len(cfg.robots)
 
     world = world if world is not None else make_empty_world(cfg.width, cfg.height, cfg.resolution)
     if cfg.random_obstacles > 0:
@@ -106,6 +117,8 @@ def run_swarm(cfg: RunConfig, world: GridWorld | None = None) -> dict:
         goal_tol=cfg.goal_tol,
         collision_mode=cfg.collision_mode,
         backend=cfg.backend,
+        robots=list(cfg.robots),
+        calibration=dict(cfg.calibration),
     )
     if viewer is None:
         return _run_headless(cfg, config, run_id, call_log)
@@ -125,7 +138,8 @@ def run_swarm(cfg: RunConfig, world: GridWorld | None = None) -> dict:
         initial_skills = {a.name: a.active_skill for a in first.ants.values()}
 
         def all_initial_done() -> bool:
-            return all(s is not None and s.done() for s in initial_skills.values())
+            # Real robots start with no goals: go straight to serving chat and teleop.
+            return all(s is None or s.done() for s in initial_skills.values())
 
         while runner.sim is first and first.steps < cfg.steps and not all_initial_done():
             runner.run_frame(realtime=cfg.realtime)
@@ -133,11 +147,21 @@ def run_swarm(cfg: RunConfig, world: GridWorld | None = None) -> dict:
         steps_run = first.steps
 
         if cfg.web_hold:
-            print(
-                f"Run finished: {successes}/{len(initial_skills)} agents reached their goals. "
-                f"Web app still running at {viewer.url}; chat commands and the mission "
-                "panel keep working (Ctrl+C to stop)."
-            )
+            if cfg.backend == "real":
+                starts = ", ".join(
+                    f"{a.name} at ({a.state.pose.x:.1f}, {a.state.pose.y:.1f}) m facing +x"
+                    for a in first.ants.values()
+                )
+                print(
+                    f"Driving {len(first.ants)} real robot(s): {starts}. Place them there, "
+                    f"then use chat or the Drive panel at {viewer.url} (Ctrl+C stops them)."
+                )
+            else:
+                print(
+                    f"Run finished: {successes}/{len(initial_skills)} agents reached their "
+                    f"goals. Web app still running at {viewer.url}; chat commands and the "
+                    "mission panel keep working (Ctrl+C to stop)."
+                )
             try:
                 while True:
                     runner.run_frame(realtime=True)

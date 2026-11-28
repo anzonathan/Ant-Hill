@@ -10,14 +10,26 @@ Project-specific guidance for AI coding agents working on the Anthill web app.
 
 ## Layout
 
-- `src/App.tsx`: header plus three resizable panes (controls · stage · chat) using
-  `react-resizable-panels`. Pane sizes persist in localStorage. `[` and `]` fold the side panes.
-- `src/components/ui/`: stock shadcn components. Add more with `pnpm dlx shadcn@latest add <name>`.
-  Keep edits there minimal (badge corners are squared for the brand).
+Modelled on the shadcn `dashboard-01` block (same as the Anthill website demo):
+
+- `src/App.tsx`: `SidebarProvider` + inset + a full-height operator chat column on the right
+  (header "Operator" button or `]` folds it; a sheet on phones). The inset holds the header,
+  `StatStrip`, the map card beside the active view's panel card, and `FleetTable` below.
+  Cmd/Ctrl+B folds the sidebar.
+- `src/components/new-mission-dialog.tsx`: the near-full-screen New mission dialog. It opens
+  once when the simulator first answers, and from the sidebar's New session button.
+- `src/lib/views.ts`: the **Simulation** views listed in the sidebar — Overview, Timeline, Missions,
+  Replay, Drive, Map editor (only while drawing). New features get a view here.
+- `src/components/app-sidebar.tsx`, `dashboard-header.tsx`, `stat-strip.tsx`, `fleet-table.tsx`:
+  the dashboard frame.
+- `src/components/panels/`: Timeline, Missions, Replay panels. `DrivePanel`, `EditorPanel`,
+  `TaskPanels` (task replay) and `ChatPanel` live in `src/components/`.
+- `src/hooks/use-session-actions.tsx`: session actions with busy state, toasts and the
+  unsaved-changes confirm. `use-mission-list.ts`: shared saved-missions list.
+- `src/components/ui/`: stock shadcn components. Add more with `pnpm dlx shadcn@latest add <name>`;
+  afterwards, check `src/index.css` for injected default colours and remove them.
 - `src/components/kit/`: Anthill building blocks (Section/FoldSection, StatGrid, ListRow,
-  StatusDot, IconButton, NumberField, FileButton, ChatMarkdown, AnthillMark, ThemeToggle).
-  Reuse these before adding new patterns.
-- `src/components/*Panel.tsx`: Run, Mission, Drive, Editor, Task replay, Chat.
+  StatusDot, IconButton, NumberField, FileButton, ChatMarkdown, AnthillMark).
 - `src/components/SimCanvas.tsx`: canvas renderer; interpolates robot poses in live view.
 
 ## Styling rules

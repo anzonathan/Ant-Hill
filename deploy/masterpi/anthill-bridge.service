@@ -1,0 +1,22 @@
+# Anthill bridge on a Hiwonder MasterPi: UDP 9100 velocity commands, MJPEG camera on 8081.
+# Installed by deploy/deploy_swarm.sh. The bridge stops the wheels itself when commands stop
+# for 0.5 s, so starting it at boot is safe: it only moves when the laptop says so.
+[Unit]
+Description=Anthill MasterPi bridge (masterpi_server.py)
+After=network-online.target motors_off_at_boot.service
+Wants=network-online.target
+# Hiwonder's own app drives the same motor board and camera.
+Conflicts=masterpi.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /home/pi/anthill/masterpi_server.py
+WorkingDirectory=/home/pi/anthill
+Restart=on-failure
+RestartSec=2
+# SIGTERM makes the server zero the motors before exiting.
+KillSignal=SIGTERM
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target

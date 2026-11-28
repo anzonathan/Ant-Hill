@@ -7,6 +7,8 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 
+from anthill.backends.real import DEFAULT_CALIBRATION_FILE, load_calibration_file
+from anthill.environments import DEFAULT_ENVIRONMENT_DIR, load_environment
 from anthill.eval.benchmarks import run_benchmarks
 from anthill.llm_log import read_log, render_review_markdown, sample_reasoning, summarize
 from anthill.run import RunConfig, run_swarm
@@ -24,9 +26,23 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser = subparsers.add_parser("run", help="Run a navigation swarm scenario.")
     run_parser.add_argument(
         "--backend",
-        choices=["sim2d", "mujoco"],
+        choices=["sim2d", "mujoco", "real"],
         default="sim2d",
-        help="sim2d (fast, kinematic) or mujoco (3D physics; web app opens a 3D window).",
+        help=(
+            "sim2d (fast, kinematic), mujoco (3D physics; web app opens a 3D window), or "
+            "real (physical robots through the MasterPi bridge; needs --web and --robot)."
+        ),
+    )
+    run_parser.add_argument(
+        "--robot",
+        action="append",
+        default=[],
+        metavar="HOST[:PORT]",
+        help=(
+            "With --backend real: a robot's bridge address (default port 9100). Repeat once "
+            "per robot. Robots start in the bottom-left corner facing +x (MasterPi: "
+            "(0.275, 0.275), (0.275, 0.625), ... m on 5 cm cells); the terminal prints each start."
+        ),
     )
     run_parser.add_argument("--agents", type=int, default=4, help="Number of agents.")
     run_parser.add_argument(
@@ -56,6 +72,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--obstacle-file",
         default=None,
         help="Path to a saved world JSON file (downloaded from the web editor or save_world).",
+    )
+    run_parser.add_argument(
+        "--calibration",
+        default=DEFAULT_CALIBRATION_FILE,
+        metavar="PATH",
+        help=(
+            "With --backend real: per-robot calibration written by deploy/calibrate.py "
+            "(default: calibration.json, used when it exists)."
+        ),
+    )
+    run_parser.add_argument(
+        "--environment",
+        default=None,
+        metavar="ID",
+        help=(
+            "Start from a saved environment in environments/ (e.g. arena-4ft); sets the map "
+            "size, grid resolution and obstacles, overriding --grid and --resolution."
+        ),
     )
     run_parser.add_argument(
         "--draw",
@@ -142,11 +176,53 @@ def build_parser() -> argparse.ArgumentParser:
     bench_parser.add_argument("--csv", default=None, help="Optional path to write CSV results.")
     bench_parser.add_argument("--seed", type=int, default=42)
 
+    rl_parser = subparsers.add_parser(
+        "rl-eval",
+        help="Evaluate navigation policies among changing obstacles (needs --extra rl).",
+    )
+    rl_parser.add_argument(
+        "--policies",
+        default="astar,astar-never,rrt_star,straight",
+        help="Comma-separated: astar, rrt_star, aco (add -change or -never), straight, random.",
+    )
+    rl_parser.add_argument(
+        "--levels",
+        default="static,movers,doors,hard",
+        help="Comma-separated levels: static, movers, doors, hard, ood.",
+    )
+    rl_parser.add_argument(
+        "--episodes", type=int, default=10, help="Held-out test seeds per level (from 10000)."
+    )
+    rl_parser.add_argument(
+        "--out", default=None, help="Folder for episodes.csv, summary.json, summary.md."
+    )
+    rl_parser.add_argument("--quiet", action="store_true", help="Do not print each episode.")
+
     return parser
 
 
+def _cmd_rl_eval(args: argparse.Namespace) -> int:
+    try:
+        from anthill.rl.evaluate import evaluate, summarize, to_markdown, write_results
+        from anthill.rl.scenarios import held_out_seeds
+    except ImportError as exc:  # gymnasium is optional
+        print(f"rl-eval needs the rl extra ({exc}). Install with: uv sync --extra rl")
+        return 1
+    policies = [p.strip() for p in args.policies.split(",") if p.strip()]
+    levels = [lv.strip() for lv in args.levels.split(",") if lv.strip()]
+    results = evaluate(policies, levels, held_out_seeds(args.episodes), progress=not args.quiet)
+    print()
+    print(to_markdown(summarize(results)))
+    if args.out:
+        for label, path in write_results(results, args.out).items():
+            print(f"{label}: {path}")
+    return 0
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
-    if args.obstacle_file is not None:
+    if args.environment is not None:
+        world = load_environment(DEFAULT_ENVIRONMENT_DIR, args.environment)
+    elif args.obstacle_file is not None:
         world = load_world(args.obstacle_file)
     else:
         world = make_empty_world(args.grid[0], args.grid[1], args.resolution)
@@ -173,6 +249,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         run_id=args.run_id,
         mission=args.mission,
         mission_dir=args.mission_dir,
+        robots=args.robot,
+        calibration=load_calibration_file(args.calibration) if args.backend == "real" else {},
     )
     summary = run_swarm(cfg, world=world)
     print(
@@ -255,6 +333,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_bench(args)
     if args.command == "logs":
         return _cmd_logs(args)
+    if args.command == "rl-eval":
+        return _cmd_rl_eval(args)
     return 0
 
 

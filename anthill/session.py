@@ -21,11 +21,13 @@ from typing import Any
 import numpy as np
 
 from anthill.backends.base import Backend
+from anthill.backends.real import RealBackend, real_embodiment, real_start_poses
 from anthill.backends.sim2d import Sim2DBackend
 from anthill.control.teleop import Drive, PressTeleop
 from anthill.core.ant import Ant
 from anthill.core.task import Task, TaskStatus
 from anthill.core.types import AntState, BodyCommand, Pose
+from anthill.environments import DEFAULT_ENVIRONMENT_DIR, load_environment, save_environment
 from anthill.mission import (
     Checkpoint,
     Mission,
@@ -83,11 +85,42 @@ def _make_backend(config: SessionConfig) -> Backend:
             raise ValueError("the MuJoCo backend needs mujoco: uv sync --extra mujoco")
         # Headless: the window is a separate MuJoCoWindow, so keyframe copies stay cheap.
         return MuJoCoBackend(headless=True)
+    if config.backend == "real":
+        return RealBackend(robots=config.robots, calibration=config.calibration)
     raise ValueError(f"unknown backend '{config.backend}'. Choose from: {', '.join(BACKENDS)}")
+
+
+def _build_real_session(config: SessionConfig) -> LiveSim:
+    """Physical robots: no random starts or goals. Robots wait at known poses for commands."""
+    if not config.robots:
+        raise ValueError("the real backend needs at least one robot address (--robot HOST)")
+    if len(config.robots) > MAX_AGENTS:
+        raise ValueError(f"at most {MAX_AGENTS} robots")
+    emb = real_embodiment(config.embodiment)
+    world = world_from_dict(config.world)
+    backend = _make_backend(config)
+    backend.reset(world, seed=config.seed)
+    occupancy = world.to_occupancy_grid(inflation_radius=emb.footprint_radius)
+    ants: list[Ant] = []
+    for i, pose in enumerate(
+        real_start_poses(len(config.robots), emb.footprint_radius, world.resolution)
+    ):
+        r, c = world.world_to_cell(pose.x, pose.y)
+        if pose.y >= world.height or occupancy[r, c]:
+            raise ValueError(
+                f"start ({pose.x:.1f}, {pose.y:.1f}) m for robot {i} is off the map or blocked; "
+                "make the map taller or clear the left edge"
+            )
+        name = f"ant_{i}"
+        backend.spawn(emb, name, pose)
+        ants.append(Ant(name=name, embodiment=emb, state=AntState(name=name, pose=pose)))
+    return LiveSim(world, backend, ants, emb.footprint_radius, config.goal_tol, {})
 
 
 def build_session(config: SessionConfig) -> LiveSim:
     """Step 0 of a session: spawn robots at seeded starts and assign seeded goals."""
+    if config.backend == "real":
+        return _build_real_session(config)
     if not 1 <= config.agents <= MAX_AGENTS:
         raise ValueError(f"agents must be between 1 and {MAX_AGENTS}")
     if config.backend == "mujoco" and config.agents > MAX_MUJOCO_AGENTS:
@@ -543,8 +576,11 @@ class MissionRunner:
         mission_dir: str | Path,
         run_id: str | None = None,
         show_mujoco_window: bool = True,
+        environment_dir: str | Path = DEFAULT_ENVIRONMENT_DIR,
     ) -> None:
         self.hub = hub
+        self.environment_dir = Path(environment_dir)
+        hub.environment_dir = self.environment_dir
         # MuJoCo sessions also open a native 3D window (see anthill.backends.mujoco_window).
         self.show_mujoco_window = show_mujoco_window
         self.window: Any = None
@@ -606,6 +642,17 @@ class MissionRunner:
     @property
     def is_editing(self) -> bool:
         return self._pending_new is not None
+
+    @property
+    def on_hardware(self) -> bool:
+        """True when the session drives physical robots (no rewinding them)."""
+        return self.mission is not None and self.mission.config.backend == "real"
+
+    def _refuse_on_hardware(self, what: str) -> None:
+        if self.on_hardware:
+            raise ValueError(
+                f"cannot {what} while driving real robots; restart `anthill run` instead"
+            )
 
     @property
     def is_replaying(self) -> bool:
@@ -831,6 +878,7 @@ class MissionRunner:
         return f"speed {speed:g}x", {}
 
     def _control_goto(self, args: dict) -> tuple[str, dict]:
+        self._refuse_on_hardware("rewind or re-simulate")
         assert self.sim is not None and self.mission is not None
         try:
             target = int(args.get("step", 0))
@@ -900,6 +948,7 @@ class MissionRunner:
         return f"saved to {path}", {"file": path.name}
 
     def _control_load(self, args: dict) -> tuple[str, dict]:
+        self._refuse_on_hardware("load a mission (its replay would drive the robots)")
         if isinstance(args.get("mission"), dict):  # uploaded from the browser
             mission = Mission.from_dict(args["mission"])
             self.start(mission.config, mission=mission, paused=True)
@@ -911,6 +960,7 @@ class MissionRunner:
         return f"loaded '{self.mission.name}' ({path.name})", {}
 
     def _control_new_session(self, args: dict) -> tuple[str, dict]:
+        self._refuse_on_hardware("start a new session")
         current = self.mission.config if self.mission is not None else None
         try:
             agents = int(args.get("agents", current.agents if current else 4))
@@ -929,15 +979,21 @@ class MissionRunner:
         if not 0 <= obstacles <= MAX_RANDOM_OBSTACLES:
             raise ValueError(f"random_obstacles must be between 0 and {MAX_RANDOM_OBSTACLES}")
         source = str(args.get("map", "current"))
-        if source not in ("current", "blank", "draw"):
-            raise ValueError("map must be 'current', 'blank', or 'draw'")
+        if source not in ("current", "blank", "draw", "environment"):
+            raise ValueError("map must be 'current', 'blank', 'draw', or 'environment'")
 
-        base = world_from_dict(current.world) if current else make_empty_world(12.0, 8.0, 0.25)
-        world = (
-            base
-            if source == "current"
-            else make_empty_world(base.width, base.height, base.resolution)
-        )
+        if source == "environment":
+            # A saved environment sets the size and grid, and its obstacles are kept.
+            world = load_environment(self.environment_dir, str(args.get("environment") or ""))
+        else:
+            base = (
+                world_from_dict(current.world) if current else make_empty_world(12.0, 8.0, 0.25)
+            )
+            world = (
+                base
+                if source == "current"
+                else make_empty_world(base.width, base.height, base.resolution)
+            )
         if obstacles:
             add_random_obstacles(world, n=obstacles, seed=seed)
         options = {
@@ -979,6 +1035,19 @@ class MissionRunner:
             self.hub.accepting_commands = self.sim is not None
             self.notice = f"New session failed: {exc}"
             self.push()
+
+    def _control_save_environment(self, args: dict) -> tuple[str, dict]:
+        """Save the current session's map (size, grid, obstacles) as a named environment."""
+        assert self.mission is not None
+        world = world_from_dict(self.mission.config.world)
+        env = save_environment(
+            self.environment_dir,
+            str(args.get("name") or ""),
+            world,
+            description=str(args.get("description") or ""),
+            overwrite=bool(args.get("overwrite", False)),
+        )
+        return f"saved environment '{env['name']}'", {"environment": env}
 
     def _control_cancel_edit(self, args: dict) -> tuple[str, dict]:
         if not self.is_editing:

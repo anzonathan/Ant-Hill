@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -67,14 +68,19 @@ def _compile_urdf_uncached(urdf_path: Path) -> str:
     urdf_name = urdf_path.name
 
     # MuJoCo URDF loader strips directory prefixes from mesh paths.
-    # Symlink mesh files to URDF directory if they exist in a subdirectory.
+    # Link (or copy) mesh files into the URDF directory if they live in a subdirectory.
+    # Windows only allows symlinks with Developer Mode or admin rights, so fall back to
+    # a temporary copy there.
     mesh_symlinks: list[Path] = []
     meshes_dir = urdf_dir / "meshes"
     if meshes_dir.is_dir():
         for mesh_file in meshes_dir.glob("*.stl"):
             link_path = urdf_dir / mesh_file.name
             if not link_path.exists():
-                link_path.symlink_to(mesh_file)
+                try:
+                    link_path.symlink_to(mesh_file)
+                except OSError:
+                    shutil.copy2(mesh_file, link_path)
                 mesh_symlinks.append(link_path)
 
     try:
@@ -159,7 +165,8 @@ def _prefix_element_names(elem: ET.Element, prefix: str) -> None:
     # Prefix name if present
     if elem.tag in ("joint", "geom", "body", "site"):
         name = elem.get("name")
-        if name and not name.startswith(prefix):
+        # Match "<prefix>_", not just "<prefix>": robot "a" must still prefix "arm_...".
+        if name and not name.startswith(f"{prefix}_"):
             elem.set("name", f"{prefix}_{xml_name(name)}")
 
     # Update mesh/material references in geoms
