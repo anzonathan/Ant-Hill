@@ -76,8 +76,17 @@ Platform notes:
   keep the old path: run `deactivate`, then `uv sync --dev --extra mujoco --reinstall`.
 
 **LLM chat** (`--web --llm`, and `LLMQueen`) needs no extra: `openai` is a core dependency.
-Default: Ollama at `http://localhost:11434` with `ibm/granite4:3b`
-(`ollama pull ibm/granite4:3b`). Override with `LLM_PROVIDER`, `LLM_MODEL`,
+**Recommended model: `qwen3:1.7b`**, the model Anthill was developed and tested with (about
+20 s per command on a laptop CPU, against 2–5 min for `ibm/granite4:3b`):
+
+```bash
+ollama pull qwen3:1.7b
+export LLM_MODEL=qwen3:1.7b
+uv run anthill run --web --llm
+```
+
+Without `LLM_MODEL`, Anthill uses Ollama at `http://localhost:11434` with `ibm/granite4:3b`.
+Override with `LLM_PROVIDER`, `LLM_MODEL`,
 `LLM_BASE_URL` and `LLM_API_KEY` (any OpenAI-compatible endpoint). `LLM_REASONING_EFFORT=none`
 (default) turns off thinking on Qwen3-style models; set `low` / `medium` / `high` to turn it
 back on, or `default` to leave it to the model. On Windows, set variables with
