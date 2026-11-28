@@ -321,3 +321,189 @@ def test_calibrate_script_against_fake_bridge(bridge: FakeBridge, tmp_path, monk
     assert entry["linear_scale"] == pytest.approx(1.2 / 1.5, abs=1e-3)
     assert entry["angular_scale"] == pytest.approx(300 / 360, abs=1e-3)
     assert bridge.commands[-1] == {"v": 0.0, "w": 0.0, "seq": bridge.commands[-1]["seq"]}
+
+
+# -- starting real robots and sizing the arena from the web app --------------------
+
+
+def _web_runner(tmp_path, calibration: dict | None = None):
+    from anthill.server import SimHub
+    from anthill.session import MissionRunner
+
+    cal_file = tmp_path / "calibration.json"
+    if calibration is not None:
+        cal_file.write_text(json.dumps(calibration))
+    hub = SimHub()
+    runner = MissionRunner(hub, tmp_path / "missions", run_id="t", calibration_file=cal_file)
+    runner.start(SessionConfig(world=world_to_dict(make_empty_world(6.0, 4.0, 0.25)), agents=2))
+    return runner, hub
+
+
+def _web_control(runner, hub, action: str, **args) -> dict:
+    from anthill.server import SimCommand
+
+    command = SimCommand(name=action, args=args)
+    hub._controls.put(command)
+    runner.run_frame(realtime=False)
+    assert command.result is not None
+    return command.result
+
+
+def test_new_session_sets_arena_size(tmp_path) -> None:
+    runner, hub = _web_runner(tmp_path)
+    result = _web_control(
+        runner, hub, "new_session", map="blank", width=3.5, height=2.25, resolution=0.05
+    )
+    assert result["ok"], result
+    world = runner.sim.world
+    assert (world.width, world.height, world.resolution) == (3.5, 2.25, 0.05)
+    assert runner.session_view()["config"]["world"] == {
+        "width": 3.5,
+        "height": 2.25,
+        "resolution": 0.05,
+    }
+
+
+def test_new_session_keep_ignores_arena_size(tmp_path) -> None:
+    runner, hub = _web_runner(tmp_path)
+    assert _web_control(runner, hub, "new_session", map="current", width=3.0, height=3.0)["ok"]
+    assert (runner.sim.world.width, runner.sim.world.height) == (6.0, 4.0)
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        ({"width": 0.1}, "width must be between"),
+        ({"height": 500}, "height must be between"),
+        ({"resolution": 0.001}, "grid resolution"),
+        ({"width": 100, "height": 100, "resolution": 0.05}, "coarser grid"),
+        ({"width": "wide"}, "must be numbers"),
+    ],
+)
+def test_new_session_rejects_bad_arena(tmp_path, args, message) -> None:
+    runner, hub = _web_runner(tmp_path)
+    result = _web_control(runner, hub, "new_session", map="blank", **args)
+    assert not result["ok"] and message in result["detail"]
+
+
+def test_new_session_connects_real_robots(bridge: FakeBridge, tmp_path) -> None:
+    runner, hub = _web_runner(tmp_path, {bridge.address: {"linear_scale": 0.5}})
+    result = _web_control(
+        runner,
+        hub,
+        "new_session",
+        backend="real",
+        robots=[bridge.address],
+        embodiment="masterpi",
+        map="blank",
+        width=2.0,
+        height=1.5,
+        resolution=0.05,
+    )
+    assert result["ok"], result
+    assert "Place the robots" in result["detail"] and "ant_0" in result["detail"]
+    assert runner.on_hardware and list(runner.sim.ants) == ["ant_0"]
+    backend = runner.sim.backend
+    assert isinstance(backend, RealBackend)
+    assert backend.links["ant_0"].cal.linear_scale == 0.5  # read from calibration_file
+    runner.run_frame(realtime=False)
+    bridge.wait_for(1)
+    assert bridge.commands  # the bridge is being driven
+    assert "links" in hub.snapshot()[1]
+
+    # From hardware, a new simulated session stops the robots and releases the socket.
+    before = len(bridge.commands)
+    assert _web_control(runner, hub, "new_session", backend="sim2d", agents=2, map="blank")["ok"]
+    bridge.wait_for(before + 1)
+    assert bridge.commands[-1]["v"] == 0 and bridge.commands[-1]["w"] == 0
+    assert backend._sock is None and not runner.on_hardware
+
+
+@pytest.mark.parametrize(
+    "robots, message",
+    [
+        ([], "at least one robot"),
+        (["10.0.0.1", "10.0.0.1:9100"], "listed twice"),
+        (["10.0.0.1:port"], "bad robot address"),
+    ],
+)
+def test_new_session_rejects_bad_robot_lists(tmp_path, robots, message) -> None:
+    runner, hub = _web_runner(tmp_path)
+    result = _web_control(runner, hub, "new_session", backend="real", robots=robots)
+    assert not result["ok"] and message in result["detail"]
+
+
+def test_saved_real_mission_is_not_replayed(tmp_path) -> None:
+    from anthill.mission import Mission
+
+    runner, hub = _web_runner(tmp_path)
+    config = SessionConfig(
+        world=world_to_dict(make_empty_world(2.0, 2.0, 0.05)), backend="real", robots=["10.0.0.9"]
+    )
+    mission = Mission(name="lab", config=config, run_id="t")
+    result = _web_control(runner, hub, "load", mission=mission.to_dict())
+    assert not result["ok"] and "would move them again" in result["detail"]
+
+
+def test_probe_robots_sends_only_a_stop(bridge: FakeBridge) -> None:
+    from anthill.backends.real import probe_robots
+
+    silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    silent.bind(("127.0.0.1", 0))
+    try:
+        dead = f"127.0.0.1:{silent.getsockname()[1]}"
+        live = {"10.0.0.5:9100": {"connected": True, "battery_v": 7.1, "sonar_m": None}}
+        ok, missing, in_session = probe_robots(
+            [bridge.address, dead, "10.0.0.5"], skip=live, timeout=0.5
+        )
+    finally:
+        silent.close()
+    assert ok["ok"] and ok["battery_v"] == 7.6 and ok["sonar_m"] == 2.0
+    assert all(c["v"] == 0 and c["w"] == 0 for c in bridge.commands)
+    assert not missing["ok"] and "no reply" in missing["error"]
+    assert in_session["ok"] and in_session["live"] and in_session["battery_v"] == 7.1
+
+
+def test_robot_endpoints(bridge: FakeBridge, tmp_path) -> None:
+    from fastapi.testclient import TestClient
+
+    from anthill.server import SimHub, create_app
+
+    hub = SimHub()
+    hub.calibration_file = tmp_path / "calibration.json"
+    hub.calibration_file.write_text(json.dumps({"10.0.0.7": {"note": "lab bot"}}))
+    client = TestClient(create_app(hub))
+    assert client.get("/api/robots").json()["robots"] == [
+        {"address": "10.0.0.7:9100", "note": "lab bot"}
+    ]
+    reply = client.post("/api/robots/probe", json={"robots": [bridge.address]}).json()
+    assert reply["robots"][0]["ok"]
+    assert client.post("/api/robots/probe", json={"robots": []}).status_code == 400
+
+
+def test_up_builds_then_runs_the_web_app(monkeypatch) -> None:
+    from anthill import cli
+
+    seen: dict = {}
+    monkeypatch.setattr(cli, "_ensure_web_build", lambda force=False: seen.setdefault("b", True))
+    monkeypatch.setattr(cli, "_cmd_run", lambda args: seen.setdefault("run", args) and 0)
+    assert cli.main(["up", "--lan", "--no-browser"]) == 0
+    args = seen["run"]
+    assert seen["b"] and args.web and args.llm and args.no_browser and args.host == "0.0.0.0"
+    assert args.backend == "sim2d"  # simulator or real robots are picked in the dialog
+
+
+def test_web_build_is_stale(tmp_path) -> None:
+    from anthill.cli import _web_build_is_stale
+
+    src, dist = tmp_path / "web", tmp_path / "dist"
+    (src / "src").mkdir(parents=True)
+    assert _web_build_is_stale(src, dist)  # never built
+    dist.mkdir()
+    (src / "src" / "App.tsx").write_text("x")
+    (dist / "index.html").write_text("x")
+    assert not _web_build_is_stale(src, dist)
+    import os
+
+    os.utime(src / "src" / "App.tsx", (time.time() + 10, time.time() + 10))
+    assert _web_build_is_stale(src, dist)

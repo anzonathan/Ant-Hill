@@ -21,7 +21,14 @@ from typing import Any
 import numpy as np
 
 from anthill.backends.base import Backend
-from anthill.backends.real import RealBackend, real_embodiment, real_start_poses
+from anthill.backends.real import (
+    DEFAULT_CALIBRATION_FILE,
+    RealBackend,
+    load_calibration_file,
+    parse_address,
+    real_embodiment,
+    real_start_poses,
+)
 from anthill.backends.sim2d import Sim2DBackend
 from anthill.control.teleop import Drive, PressTeleop
 from anthill.core.ant import Ant
@@ -53,6 +60,61 @@ from anthill.worlds.grid import GridWorld
 
 MAX_AGENTS = 32
 MAX_RANDOM_OBSTACLES = 60
+# Arena size limits for a new session (metres, and grid cells so planning stays fast).
+MIN_ARENA_M = 0.5
+MAX_ARENA_M = 100.0
+MIN_RESOLUTION_M = 0.02
+MAX_RESOLUTION_M = 1.0
+MAX_ARENA_CELLS = 250_000
+
+
+def parse_arena(args: dict, base: GridWorld) -> tuple[float, float, float]:
+    """Width, height and grid resolution (m) from `args`, defaulting to `base`'s."""
+    try:
+        width = float(args.get("width", base.width))
+        height = float(args.get("height", base.height))
+        resolution = float(args.get("resolution", base.resolution))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("width, height, and resolution must be numbers") from exc
+    for label, value in (("width", width), ("height", height)):
+        if not MIN_ARENA_M <= value <= MAX_ARENA_M:
+            raise ValueError(f"{label} must be between {MIN_ARENA_M:g} and {MAX_ARENA_M:g} m")
+    if not MIN_RESOLUTION_M <= resolution <= MAX_RESOLUTION_M:
+        raise ValueError(
+            f"grid resolution must be between {MIN_RESOLUTION_M:g} and {MAX_RESOLUTION_M:g} m"
+        )
+    cells = math.ceil(width / resolution) * math.ceil(height / resolution)
+    if cells > MAX_ARENA_CELLS:
+        raise ValueError(
+            f"{width:g} x {height:g} m on a {resolution * 100:g} cm grid is {cells:,} cells; "
+            f"use a coarser grid (at most {MAX_ARENA_CELLS:,} cells)"
+        )
+    return width, height, resolution
+
+
+def parse_robot_addresses(value: object) -> list[str]:
+    """Robot bridge addresses from the browser: a list (or comma/space-separated text)."""
+    items = value.replace(",", " ").split() if isinstance(value, str) else value
+    if not isinstance(items, list):
+        raise ValueError("robots must be a list of addresses")
+    robots: list[str] = []
+    for item in items:
+        spec = str(item).strip()
+        if not spec:
+            continue
+        try:
+            host, port = parse_address(spec)
+        except ValueError as exc:
+            raise ValueError(f"bad robot address '{spec}': {exc}") from exc
+        key = f"{host}:{port}"
+        if key in robots:
+            raise ValueError(f"robot address {key} is listed twice")
+        robots.append(key)
+    if not robots:
+        raise ValueError("add at least one robot address (e.g. 192.168.1.41)")
+    if len(robots) > MAX_AGENTS:
+        raise ValueError(f"at most {MAX_AGENTS} robots")
+    return robots
 
 
 def sample_free_cells(
@@ -71,7 +133,7 @@ def sample_free_cells(
     return [world.cell_to_world(int(r), int(c)) for r, c in free[idx]]
 
 
-BACKENDS = ("sim2d", "mujoco")
+BACKENDS = ("sim2d", "mujoco", "real")
 MAX_MUJOCO_AGENTS = 8  # mesh-heavy robots; more makes each tick too slow on a laptop
 
 
@@ -577,8 +639,12 @@ class MissionRunner:
         run_id: str | None = None,
         show_mujoco_window: bool = True,
         environment_dir: str | Path = DEFAULT_ENVIRONMENT_DIR,
+        calibration_file: str | Path = DEFAULT_CALIBRATION_FILE,
     ) -> None:
         self.hub = hub
+        # Real robots started from the browser read their calibration from here.
+        self.calibration_file = Path(calibration_file)
+        hub.calibration_file = self.calibration_file
         self.environment_dir = Path(environment_dir)
         hub.environment_dir = self.environment_dir
         # MuJoCo sessions also open a native 3D window (see anthill.backends.mujoco_window).
@@ -617,6 +683,9 @@ class MissionRunner:
     ) -> None:
         """Replace the current session with step 0 of `config` (or of `mission`)."""
         sim = build_session(mission.config if mission is not None else config)
+        previous = self.sim
+        if previous is not None and isinstance(previous.backend, RealBackend):
+            previous.backend.close()  # stop the old robots and release the UDP socket
         self.session_id += 1
         self.sim = sim
         self.mission = mission or Mission(
@@ -637,6 +706,7 @@ class MissionRunner:
 
     def load_file(self, path: str | Path, paused: bool = False) -> None:
         mission = load_mission(path)
+        _refuse_real_replay(mission)
         self.start(mission.config, mission=mission, saved_file=Path(path).name, paused=paused)
 
     @property
@@ -727,7 +797,10 @@ class MissionRunner:
         if self.sim is None or self.is_editing:
             return
         self._sync_window()
-        self.hub.set_state({**self.sim.view_state(), "session": self.session_view()})
+        state = {**self.sim.view_state(), "session": self.session_view()}
+        if isinstance(self.sim.backend, RealBackend):
+            state["links"] = self.sim.backend.status()
+        self.hub.set_state(state)
 
     # -- MuJoCo 3D window -------------------------------------------------------
     def _sync_window(self) -> None:
@@ -788,6 +861,12 @@ class MissionRunner:
                 "embodiment": mission.config.embodiment,
                 "backend": mission.config.backend,
                 "seed": mission.config.seed,
+                "robots": list(mission.config.robots),
+                "world": {
+                    "width": self.sim.world.width,
+                    "height": self.sim.world.height,
+                    "resolution": self.sim.world.resolution,
+                },
             },
         }
 
@@ -951,6 +1030,7 @@ class MissionRunner:
         self._refuse_on_hardware("load a mission (its replay would drive the robots)")
         if isinstance(args.get("mission"), dict):  # uploaded from the browser
             mission = Mission.from_dict(args["mission"])
+            _refuse_real_replay(mission)
             self.start(mission.config, mission=mission, paused=True)
             self.is_dirty = True
             return f"loaded '{mission.name}'", {}
@@ -960,7 +1040,6 @@ class MissionRunner:
         return f"loaded '{self.mission.name}' ({path.name})", {}
 
     def _control_new_session(self, args: dict) -> tuple[str, dict]:
-        self._refuse_on_hardware("start a new session")
         current = self.mission.config if self.mission is not None else None
         try:
             agents = int(args.get("agents", current.agents if current else 4))
@@ -974,6 +1053,10 @@ class MissionRunner:
         backend = str(args.get("backend", current.backend if current else "sim2d"))
         if backend not in BACKENDS:
             raise ValueError(f"backend must be one of: {', '.join(BACKENDS)}")
+        robots: list[str] = []
+        if backend == "real":
+            robots = parse_robot_addresses(args.get("robots", current.robots if current else []))
+            agents = len(robots)
         if not 1 <= agents <= MAX_AGENTS:
             raise ValueError(f"agents must be between 1 and {MAX_AGENTS}")
         if not 0 <= obstacles <= MAX_RANDOM_OBSTACLES:
@@ -986,14 +1069,9 @@ class MissionRunner:
             # A saved environment sets the size and grid, and its obstacles are kept.
             world = load_environment(self.environment_dir, str(args.get("environment") or ""))
         else:
-            base = (
-                world_from_dict(current.world) if current else make_empty_world(12.0, 8.0, 0.25)
-            )
-            world = (
-                base
-                if source == "current"
-                else make_empty_world(base.width, base.height, base.resolution)
-            )
+            base = world_from_dict(current.world) if current else make_empty_world(12.0, 8.0, 0.25)
+            # Keep reuses the current map as it is; Blank and Draw take the arena size.
+            world = base if source == "current" else make_empty_world(*parse_arena(args, base))
         if obstacles:
             add_random_obstacles(world, n=obstacles, seed=seed)
         options = {
@@ -1004,6 +1082,7 @@ class MissionRunner:
             "name": str(args.get("name") or "").strip() or None,
             "goal_tol": current.goal_tol if current else 0.15,
             "collision_mode": current.collision_mode if current else "slide",
+            "robots": robots,
         }
         if source == "draw":
             self._pending_new = options
@@ -1012,7 +1091,17 @@ class MissionRunner:
             return "map editor open: draw the map, then press Start run", {}
         self._start_new(world, options)
         assert self.mission is not None
+        if backend == "real":
+            return f"started '{self.mission.name}'. {self.notice}", {}
         return f"started '{self.mission.name}'", {}
+
+    def _real_start_notice(self) -> str:
+        assert self.sim is not None
+        starts = ", ".join(
+            f"{a.name} ({a.state.pose.x:.2f}, {a.state.pose.y:.2f}) m"
+            for a in self.sim.ants.values()
+        )
+        return f"Place the robots facing +x (right), bottom-left is (0, 0): {starts}."
 
     def _start_new(self, world: GridWorld, options: dict[str, Any]) -> None:
         config = SessionConfig(
@@ -1023,8 +1112,15 @@ class MissionRunner:
             goal_tol=options["goal_tol"],
             collision_mode=options["collision_mode"],
             backend=options["backend"],
+            robots=list(options.get("robots", [])),
+            calibration=(
+                load_calibration_file(self.calibration_file) if options["backend"] == "real" else {}
+            ),
         )
         self.start(config, name=options["name"])
+        if config.backend == "real":
+            self.notice = self._real_start_notice()
+            self.push()
 
     def _finish_new_session(self, world: GridWorld) -> None:
         options, self._pending_new = self._pending_new, None
@@ -1062,9 +1158,15 @@ class MissionRunner:
         self.close_window()
 
 
-def _adjust_note(
-    requested: tuple[float, float], final: tuple[float, float], snap_note: str
-) -> str:
+def _refuse_real_replay(mission: Mission) -> None:
+    if mission.config.backend == "real":
+        raise ValueError(
+            "this mission drove real robots; replaying it would move them again. "
+            "Start a new mission with Real robots instead"
+        )
+
+
+def _adjust_note(requested: tuple[float, float], final: tuple[float, float], snap_note: str) -> str:
     """Explain why a robot is heading somewhere other than the requested point."""
     if math.dist(requested, final) <= 1e-6:
         return ""

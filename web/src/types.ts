@@ -81,7 +81,15 @@ export type SessionView = {
   saved_file: string | null;
   is_dirty: boolean;
   notice: string | null;
-  config: {agents: number; embodiment: string; seed: number; backend?: 'sim2d' | 'mujoco' | 'real'};
+  config: {
+    agents: number;
+    embodiment: string;
+    seed: number;
+    backend?: 'sim2d' | 'mujoco' | 'real';
+    /** backend "real": one bridge address ("host:port") per robot, in ant order. */
+    robots?: string[];
+    world?: {width: number; height: number; resolution: number};
+  };
 };
 
 export type MissionSummary = {

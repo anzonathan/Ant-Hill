@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -157,6 +159,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Folder the mission panel saves to and loads from (default: missions).",
     )
 
+    up_parser = subparsers.add_parser(
+        "up",
+        help=(
+            "One command: build the web app if needed, then open it with chat on. Pick the "
+            "arena size, simulator or real robots in the New mission dialog."
+        ),
+    )
+    up_parser.add_argument(
+        "--lan",
+        action="store_true",
+        help="Serve on 0.0.0.0 so phones and other laptops on the network can open it.",
+    )
+    up_parser.add_argument("--port", type=int, default=8000, help="Web app port.")
+    up_parser.add_argument("--no-llm", action="store_true", help="Run without the chat operator.")
+    up_parser.add_argument("--no-browser", action="store_true", help="Do not open a browser.")
+    up_parser.add_argument(
+        "--rebuild", action="store_true", help="Rebuild the web app even if it looks current."
+    )
+    up_parser.add_argument(
+        "--calibration",
+        default=DEFAULT_CALIBRATION_FILE,
+        metavar="PATH",
+        help="Robot calibration file (deploy/calibrate.py writes it; default calibration.json).",
+    )
+
     logs_parser = subparsers.add_parser("logs", help="Inspect LLM call logs (JSONL).")
     logs_sub = logs_parser.add_subparsers(dest="logs_command", required=True)
     summary_parser = logs_sub.add_parser(
@@ -251,6 +278,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         mission_dir=args.mission_dir,
         robots=args.robot,
         calibration=load_calibration_file(args.calibration) if args.backend == "real" else {},
+        calibration_file=args.calibration,
     )
     summary = run_swarm(cfg, world=world)
     print(
@@ -260,6 +288,60 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if summary.get("viewer_url"):
         print(f"viewer={summary['viewer_url']}")
     return 0
+
+
+WEB_SRC = Path(__file__).resolve().parents[1] / "web"
+WEB_DIST = Path(__file__).resolve().with_name("web_dist")
+
+
+def _web_build_is_stale(src: Path = WEB_SRC, dist: Path = WEB_DIST) -> bool:
+    """True when the built app is missing or older than any file under web/src."""
+    index = dist / "index.html"
+    if not index.is_file():
+        return True
+    built = index.stat().st_mtime
+    inputs = [p for p in (src / "src").rglob("*") if p.is_file()]
+    config = ("index.html", "package.json", "vite.config.ts")
+    inputs += [src / n for n in config if (src / n).is_file()]
+    return any(p.stat().st_mtime > built for p in inputs)
+
+
+def _ensure_web_build(force: bool = False) -> bool:
+    """Build `web/` into anthill/web_dist when it is stale; False if it cannot be served."""
+    if not (WEB_SRC / "package.json").is_file():
+        return (WEB_DIST / "index.html").is_file()  # installed wheel: ships the build
+    if not force and not _web_build_is_stale():
+        return True
+    pnpm = shutil.which("pnpm")
+    if pnpm is None:
+        if (WEB_DIST / "index.html").is_file():
+            print("pnpm not found: serving the existing (older) web build.")
+            return True
+        print("The web app is not built and pnpm is missing. Install it: npm i -g pnpm")
+        return False
+    print("Building the web app (pnpm -C web build)...")
+    try:
+        if not (WEB_SRC / "node_modules").is_dir():
+            subprocess.run([pnpm, "-C", str(WEB_SRC), "install", "--frozen-lockfile"], check=True)
+        subprocess.run([pnpm, "-C", str(WEB_SRC), "build"], check=True)
+    except subprocess.CalledProcessError as exc:
+        print(f"Web build failed ({exc}).")
+        return (WEB_DIST / "index.html").is_file()
+    return True
+
+
+def _cmd_up(args: argparse.Namespace) -> int:
+    if not _ensure_web_build(force=args.rebuild):
+        return 1
+    argv = ["run", "--web", "--port", str(args.port), "--calibration", args.calibration]
+    if args.lan:
+        argv += ["--host", "0.0.0.0"]
+    if not args.no_llm:
+        argv.append("--llm")
+    if args.no_browser:
+        argv.append("--no-browser")
+    print("Configure the arena, simulator or real robots in the New mission dialog.")
+    return main(argv)
 
 
 def _load_records(paths: Sequence[str]) -> list[dict]:
@@ -329,6 +411,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "run":
         return _cmd_run(args)
+    if args.command == "up":
+        return _cmd_up(args)
     if args.command == "bench":
         return _cmd_bench(args)
     if args.command == "logs":

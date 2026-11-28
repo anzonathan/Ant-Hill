@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Added
+
+- **`anthill up`: one command to start everything** (`anthill/cli.py`). It builds the web
+  app when `web/src` is newer than `anthill/web_dist`, then runs `anthill run --web --llm`.
+  Options: `--lan`, `--port`, `--no-llm`, `--no-browser`, `--rebuild`, `--calibration`.
+- **Arena size in the New mission dialog.** Width, height (m) and grid (cm) for Blank and
+  Draw maps; `new_session` takes `width`, `height` and `resolution`, limited to
+  0.5–100 m, 2–100 cm cells and 250,000 cells (`parse_arena`, `anthill/session.py`).
+- **Real robots from the New mission dialog.** Simulator → **Real robots** takes one bridge
+  address per robot, offers robots from `calibration.json`, and **Test connection** checks
+  each bridge with a zero-velocity command (`probe_robots`, `anthill/backends/real.py`;
+  `GET /api/robots`, `POST /api/robots/probe`). Robots already in the session are reported
+  from their live link instead of being sent a stop. Real sessions push per-robot link
+  status as `links` in the state.
+
+### Changed
+
+- A new mission can now replace a real-robot session: the old robots are stopped and their
+  socket closed once the new session is built. Saved real-robot missions are refused on
+  load, so a replay never drives hardware.
+
 ### Fixed
 
 - **LeKiwi arm falling and swinging in MuJoCo** (`anthill/backends/mujoco_backend.py`). The

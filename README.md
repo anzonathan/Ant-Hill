@@ -39,12 +39,29 @@ pnpm -C web install && pnpm -C web build        # web app frontend (once, and af
 Each `uv sync` installs exactly the extras you list, so repeat every extra you want (for
 example, `--extra rl` alone removes MuJoCo).
 
-**4. Check it**
+**4. Start it: one command**
 
 ```bash
-uv run pytest
-uv run anthill run --web                        # opens the web app on http://127.0.0.1:8000
+uv run anthill up                               # builds the web app if needed, opens it with chat on
 ```
+
+`anthill up` rebuilds `web/` when its sources are newer than the build, then opens the web
+app on http://127.0.0.1:8000 with the LLM operator on. Everything else is set in the
+**New mission** dialog that opens first:
+
+- **Colony:** number of robots, seed, and the simulator: **2D**, **MuJoCo**, or **Real robots**.
+- **Connect robots** (Real robots only): one bridge address per robot, in ant order. Robots
+  in `calibration.json` appear as one-click chips. **Test connection** pings each bridge with
+  a stop command (the wheels never move) and shows battery and sonar per robot.
+- **World:** the map (Keep, Blank, Draw, or a Saved environment) and the **arena size**:
+  width and height in metres and the grid in centimetres. Size applies to Blank and Draw;
+  Keep and Saved use their own size.
+
+Options: `--lan` (serve on 0.0.0.0 for phones and other laptops), `--port`, `--no-llm`,
+`--no-browser`, `--rebuild`, `--calibration PATH`. `anthill run` still takes every option
+on the command line (see below).
+
+Run the tests with `uv run pytest`.
 
 **MuJoCo 3D window: one platform difference.** On macOS, MuJoCo's viewer only opens under
 `mjpython`; on Linux and Windows, plain Python opens it.
@@ -106,6 +123,8 @@ pnpm -C web install
 pnpm -C web build   # outputs to anthill/web_dist/, which the server serves
 ```
 
+`uv run anthill up` runs that build for you whenever `web/src` has changed.
+
 For frontend development, run the simulator and the Vite dev server side by side.
 Vite proxies `/api` (HTTP and WebSocket) to the server on port 8000:
 
@@ -118,7 +137,9 @@ API: `GET /api/state`, `WS /api/ws` (live state push), `POST /api/world` (map ed
 `POST /api/chat/stream` (streamed operator chat), `GET /api/tasks[/{id}]` (task replay),
 `POST /api/chat`, `GET /api/llm-status`, `GET /api/llm-models` (models the provider offers),
 `POST /api/llm-model` (switch the chat's model), `GET`/`POST /api/robot-models` (list and
-upload robot models), `POST /api/teleop` (keyboard driving), `GET /api/health`. Interactive
+upload robot models), `POST /api/teleop` (keyboard driving), `GET /api/robots` (robot
+addresses from `calibration.json`), `POST /api/robots/probe` (check bridges answer, with a
+zero-velocity command only), `GET /api/health`. Interactive
 docs are at `/api/docs`.
 Frontend conventions (template-first, no raw `<div>`, tokens over hex) are in
 `web/AGENTS.md`. Check them with `pnpm -C web doctor`.
@@ -196,13 +217,20 @@ ssh-copy-id -i ~/.ssh/id_ed25519_masterpi.pub pi@<robot-ip>
 deploy/deploy_swarm.sh <robot-ip> [<robot-ip> ...]
 deploy/deploy_swarm.sh --check <robot-ip> ...        # health check only
 
-# Drive them: one --robot per physical robot
-uv run anthill run --backend real --web --llm --grid 4 3 --robot <ip-1> --robot <ip-2>
+# Drive them from the web app
+uv run anthill up
 ```
 
+In the **New mission** dialog, pick **Simulator → Real robots**, add each robot's address
+(or click its chip from `calibration.json`), press **Test connection**, set the arena to the
+real floor (for example 1.22 × 1.22 m on a 5 cm grid, or **Saved → arena-4ft**), then
+**Connect and start**. The command line works too:
+`uv run anthill run --backend real --web --llm --grid 4 3 --robot <ip-1> --robot <ip-2>`.
+
 - Robots start with no goals. Robot `i` is assumed to start in the bottom-left corner, at
-  (0.275, 0.275), (0.275, 0.625), … m for a MasterPi on 5 cm cells (the terminal prints them), facing +x on the map: put it there before
-  starting. Then use chat ("move ant_0 to 1, 0.275") or the Drive panel.
+  (0.275, 0.275), (0.275, 0.625), … m for a MasterPi on 5 cm cells, facing +x on the map:
+  put it there. The start toast, the Missions panel, and (from the CLI) the terminal list
+  each start. Then use chat ("move ant_0 to 1, 0.275") or the Drive panel.
 - Small arenas need a finer grid: a 4 ft × 4 ft floor is the saved environment
   `--environment arena-4ft` (1.22 m on 5 cm cells; the default 0.25 m cells leave no room
   to plan).
@@ -213,11 +241,13 @@ uv run anthill run --backend real --web --llm --grid 4 3 --robot <ip-1> --robot 
   (and again after changing its power supply): stop `anthill run`, then
   `uv run python deploy/calibrate.py <robot-ip>`. It checks the turn direction, drives
   45 cm and spins once, asks what you measured, and saves `calibration.json`, which
-  `anthill run --backend real` loads automatically (`--calibration PATH` to override). Make `--grid` match the real floor area.
+  `anthill run --backend real` and the New mission dialog load automatically
+  (`--calibration PATH` to override). Make the arena size match the real floor area.
 - The bridge drives forward and turn only, so robots are planned as differential drive at
   ≤ 0.3 m/s. Forward motion is cut when the sonar reads under 12 cm.
-- Rewind, mission load, and new-session are disabled on hardware (a replay would drive
-  the robots). Ctrl+C sends stop commands; the watchdog is the backstop.
+- Rewind and mission load are disabled on hardware, and a mission saved with real robots
+  is never replayed (a replay would drive them). Starting a new mission from the dialog
+  stops the connected robots first. Ctrl+C sends stop commands; the watchdog is the backstop.
 - The installer disables Hiwonder's own app (`masterpi.service`). To get it back:
   `sudo systemctl disable --now anthill-bridge && sudo systemctl enable --now masterpi`.
 - For a swarm, all robots and the laptop must be on one Wi-Fi network. Switch each robot

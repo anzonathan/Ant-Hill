@@ -174,6 +174,44 @@ export type RobotModel = {
   description: string;
 };
 
+/** A robot bridge address known from calibration.json (see anthill/backends/real.py). */
+export type KnownRobot = {address: string; note: string};
+
+/** One bridge's answer to `POST /api/robots/probe` (a zero-velocity command only). */
+export type RobotProbe = {
+  address: string;
+  ok: boolean;
+  battery_v: number | null;
+  sonar_m: number | null;
+  /** Already driven by the current session: reported from its link, not pinged. */
+  live: boolean;
+  error: string | null;
+};
+
+/** Robots listed in calibration.json, to add with one click in the New mission dialog. */
+export function useKnownRobots(): KnownRobot[] {
+  const [robots, setRobots] = useState<KnownRobot[]>([]);
+  useEffect(() => {
+    let isClosed = false;
+    fetch('/api/robots', {cache: 'no-store'})
+      .then(res => (res.ok ? (res.json() as Promise<{robots: KnownRobot[]}>) : null))
+      .then(data => {
+        if (!isClosed && data) setRobots(data.robots);
+      })
+      .catch(() => {});
+    return () => {
+      isClosed = true;
+    };
+  }, []);
+  return robots;
+}
+
+/** Checks each robot's bridge answers; results come back in the order sent. */
+export async function probeRobots(robots: string[]): Promise<RobotProbe[]> {
+  const data = await postJson('/api/robots/probe', {robots});
+  return data.robots as RobotProbe[];
+}
+
 /** A saved environment: a named map to start sessions from (see anthill/environments.py). */
 export type Environment = {
   id: string;

@@ -1,15 +1,17 @@
 // Near-full-screen "New mission" dialog: opens when the web app starts, and from the
-// sidebar's New session button. Set up the colony on the left, check the summary on the
-// right (or reopen a saved mission), then start.
+// sidebar's New session button. Set up the colony (simulated or real robots) and the
+// arena on the left, check the summary on the right (or reopen a saved mission), then start.
 
 import {useEffect, useState, type ReactNode} from 'react';
-import {FolderOpen, Loader2, Play, Save} from 'lucide-react';
+import {FolderOpen, Loader2, Play, Plus, Radio, Save, X} from 'lucide-react';
 import {toast} from 'sonner';
 
 import {AnthillMark} from '@/components/kit/anthill-mark';
 import {FileButton, Field, NumberField} from '@/components/kit/fields';
+import {IconButton} from '@/components/kit/icon-button';
 import {ListRow} from '@/components/kit/list-row';
 import {SectionTitle} from '@/components/kit/section';
+import {StatusDot} from '@/components/kit/status-dot';
 import {Button} from '@/components/ui/button';
 import {
   Dialog,
@@ -37,17 +39,33 @@ import {seconds} from '@/lib/session';
 import {
   fetchLlmModels,
   LLM_MODEL_EVENT,
+  probeRobots,
   setLlmModel,
   uploadRobotModel,
   useEnvironments,
+  useKnownRobots,
   useRobotModels,
   type Environment,
   type RobotModel,
+  type RobotProbe,
 } from '../api';
 import type {SessionView} from '../types';
 
 const MAX_AGENTS = 32;
 const MAX_MUJOCO_AGENTS = 8; // anthill/session.py MAX_MUJOCO_AGENTS
+// Arena limits: anthill/session.py MIN_ARENA_M, MAX_ARENA_M, *_RESOLUTION_M, MAX_ARENA_CELLS.
+const MIN_ARENA_M = 0.5;
+const MAX_ARENA_M = 100;
+const MIN_GRID_CM = 2;
+const MAX_GRID_CM = 100;
+const MAX_ARENA_CELLS = 250_000;
+const DEFAULT_PORT = 9100;
+
+const SIMULATORS: Record<string, {label: string; summary: string}> = {
+  sim2d: {label: '2D', summary: '2D kinematics'},
+  mujoco: {label: 'MuJoCo', summary: 'MuJoCo (3D physics)'},
+  real: {label: 'Real robots', summary: 'Real robots (MasterPi bridge)'},
+};
 
 const MODEL_GROUPS: [RobotModel['kind'][], string][] = [
   [['profile'], 'Robots'],
@@ -63,6 +81,26 @@ const MAP_LABEL: Record<string, string> = {
 };
 
 const metres = (v: number) => `${Number(v.toFixed(2))} m`;
+const cm = (v: number) => `${Number((v * 100).toFixed(1))} cm`;
+
+/** "192.168.1.41" and "192.168.1.41:9100" name the same bridge. */
+const addressKey = (spec: string) => {
+  const s = spec.trim();
+  return /:\d+$/.test(s) ? s : `${s}:${DEFAULT_PORT}`;
+};
+
+function probeLabel(p: RobotProbe | undefined) {
+  if (!p) return {variant: 'neutral' as const, text: 'Not checked'};
+  if (!p.ok) return {variant: 'error' as const, text: p.error ?? 'No reply'};
+  const bits = [p.live ? 'Live in this session' : 'Answering'];
+  if (p.battery_v !== null) bits.push(`${p.battery_v.toFixed(1)} V`);
+  if (p.sonar_m !== null) bits.push(`sonar ${p.sonar_m.toFixed(2)} m`);
+  return {variant: 'success' as const, text: bits.join(' · ')};
+}
+
+type RobotRow = {id: number; address: string};
+let nextRowId = 0;
+const row = (address = ''): RobotRow => ({id: nextRowId++, address});
 
 function describeEnvironment(env: Environment) {
   const obstacles = env.obstacles === 1 ? '1 obstacle' : `${env.obstacles} obstacles`;
@@ -89,6 +127,18 @@ function NewMissionForm({session, onDone}: {session: SessionView | null; onDone:
   const [seed, setSeed] = useState(session?.config.seed ?? 42);
   const [embodiment, setEmbodiment] = useState(session?.config.embodiment ?? 'point');
   const [backend, setBackend] = useState<string>(session?.config.backend ?? 'sim2d');
+  const knownRobots = useKnownRobots();
+  const [robotRows, setRobotRows] = useState<RobotRow[]>(() => {
+    const given = session?.config.robots ?? [];
+    return given.length ? given.map(a => row(a)) : [row()];
+  });
+  // Probe results by address key; cleared for an address when it is edited.
+  const [probes, setProbes] = useState<Record<string, RobotProbe>>({});
+  const [isProbing, setIsProbing] = useState(false);
+  const currentWorld = session?.config.world ?? {width: 12, height: 8, resolution: 0.25};
+  const [width, setWidth] = useState(currentWorld.width);
+  const [height, setHeight] = useState(currentWorld.height);
+  const [gridCm, setGridCm] = useState(Number((currentWorld.resolution * 100).toFixed(1)));
   const [mapSource, setMapSource] = useState('current');
   const [obstacles, setObstacles] = useState(0);
   const [environmentId, setEnvironmentId] = useState('');
@@ -97,6 +147,9 @@ function NewMissionForm({session, onDone}: {session: SessionView | null; onDone:
   const [llmModels, setLlmModels] = useState<string[]>([]);
   const [llmModel, setLlmModelState] = useState<string | null>(null);
   const maxAgents = backend === 'mujoco' ? MAX_MUJOCO_AGENTS : MAX_AGENTS;
+  const isReal = backend === 'real';
+  const addresses = robotRows.map(r => r.address.trim()).filter(Boolean);
+  const duplicate = addresses.find((a, i) => addresses.findIndex(b => addressKey(b) === addressKey(a)) !== i);
 
   useEffect(() => {
     let isClosed = false;
@@ -134,6 +187,41 @@ function NewMissionForm({session, onDone}: {session: SessionView | null; onDone:
     }
   };
 
+  const setRowAddress = (id: number, address: string) =>
+    setRobotRows(rows => rows.map(r => (r.id === id ? {...r, address} : r)));
+  const removeRow = (id: number) =>
+    setRobotRows(rows => (rows.length > 1 ? rows.filter(r => r.id !== id) : [row()]));
+  const addRobot = (address = '') =>
+    setRobotRows(rows => {
+      const empty = rows.find(r => !r.address.trim());
+      if (address && empty) return rows.map(r => (r.id === empty.id ? {...r, address} : r));
+      return rows.length >= MAX_AGENTS ? rows : [...rows, row(address)];
+    });
+  const unlisted = knownRobots.filter(k => !addresses.some(a => addressKey(a) === k.address));
+
+  const testConnection = async () => {
+    if (!addresses.length) return;
+    setIsProbing(true);
+    try {
+      const results = await probeRobots(addresses);
+      setProbes(prev => {
+        const next = {...prev};
+        results.forEach((r, i) => (next[addressKey(addresses[i])] = r));
+        return next;
+      });
+      const answering = results.filter(r => r.ok).length;
+      if (answering === results.length) toast.success(`All ${answering} robot${answering === 1 ? '' : 's'} answering`);
+      else toast.error(`${results.length - answering} of ${results.length} robots not answering`);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setIsProbing(false);
+    }
+  };
+  const probed = addresses.map(a => probes[addressKey(a)]);
+  const answering = probed.filter(p => p?.ok).length;
+  const isProbed = addresses.length > 0 && probed.every(Boolean);
+
   const modelGroups = MODEL_GROUPS.map(([kinds, title]) => ({
     title,
     models: robotModels.models.filter(m => kinds.includes(m.kind)),
@@ -141,8 +229,25 @@ function NewMissionForm({session, onDone}: {session: SessionView | null; onDone:
   const model = robotModels.models.find(m => m.id === embodiment);
   const environment = environments.find(e => e.id === environmentId) ?? environments[0];
   const needsEnvironment = mapSource === 'environment' && !environment;
-  // Real robots can't be swapped for a new or replayed session (anthill/session.py).
+  // Driving real robots: saved missions can't be replayed (they would move the robots).
   const isHardware = session?.config.backend === 'real';
+  // Keep and Saved bring their own size; Blank and Draw take the arena fields.
+  const isArenaEditable = mapSource === 'blank' || mapSource === 'draw';
+  const arena =
+    mapSource === 'environment' && environment
+      ? {width: environment.width, height: environment.height, resolution: environment.resolution}
+      : isArenaEditable
+        ? {width, height, resolution: gridCm / 100}
+        : currentWorld;
+  const cells = Math.ceil(arena.width / arena.resolution) * Math.ceil(arena.height / arena.resolution);
+  const isArenaTooFine = isArenaEditable && cells > MAX_ARENA_CELLS;
+  const robotProblem = !isReal
+    ? null
+    : !addresses.length
+      ? 'Add at least one robot address.'
+      : duplicate
+        ? `${duplicate} is listed twice.`
+        : null;
 
   const saveEnvironment = async () => {
     const ok = await act('save_environment', {name: saveName}, {key: 'save_environment'});
@@ -163,6 +268,8 @@ function NewMissionForm({session, onDone}: {session: SessionView | null; onDone:
         environment: environment?.id,
         random_obstacles: obstacles,
         name,
+        ...(isArenaEditable ? {width, height, resolution: gridCm / 100} : {}),
+        ...(isReal ? {robots: addresses} : {}),
       });
       if (ok) onDone();
     });
@@ -174,10 +281,17 @@ function NewMissionForm({session, onDone}: {session: SessionView | null; onDone:
 
   const summary: [string, ReactNode][] = [
     ['Name', name.trim() || 'Auto-named'],
-    ['Robots', `${agents} × ${model?.label ?? embodiment}`],
-    ['Simulator', backend === 'mujoco' ? 'MuJoCo (3D physics)' : '2D kinematics'],
+    ['Robots', `${isReal ? addresses.length : agents} × ${model?.label ?? embodiment}`],
+    ['Simulator', SIMULATORS[backend]?.summary ?? backend],
+    ...(isReal
+      ? ([['Connection', isProbed ? `${answering} of ${addresses.length} answering` : 'Not tested']] as [
+          string,
+          ReactNode,
+        ][])
+      : []),
     ['Seed', seed],
     ['Map', mapSource === 'environment' ? (environment?.name ?? 'None saved yet') : MAP_LABEL[mapSource]],
+    ['Arena', `${metres(arena.width)} × ${metres(arena.height)} · ${cm(arena.resolution)} grid`],
     ['Random obstacles', obstacles],
     ...(llmModel ? ([['Operator LLM', llmModel]] as [string, ReactNode][]) : []),
   ];
@@ -204,7 +318,13 @@ function NewMissionForm({session, onDone}: {session: SessionView | null; onDone:
 
           <Group title="Colony">
             <div className="grid grid-cols-2 gap-3">
-              <NumberField label="Robots" value={agents} min={1} max={maxAgents} isInteger onChange={setAgents} />
+              {isReal ? (
+                <Field label="Robots" description="One per address below.">
+                  <p className="flex h-8 items-center text-sm font-medium tabular-nums">{addresses.length}</p>
+                </Field>
+              ) : (
+                <NumberField label="Robots" value={agents} min={1} max={maxAgents} isInteger onChange={setAgents} />
+              )}
               <NumberField label="Seed" value={seed} isInteger onChange={setSeed} />
             </div>
             <Field
@@ -212,7 +332,9 @@ function NewMissionForm({session, onDone}: {session: SessionView | null; onDone:
               description={
                 backend === 'mujoco'
                   ? `3D physics, up to ${MAX_MUJOCO_AGENTS} robots. Also opens a MuJoCo window (on macOS, start Anthill with mjpython).`
-                  : 'Fast 2D kinematics.'
+                  : isReal
+                    ? 'Drives MasterPi robots over Wi-Fi through their Anthill bridge. Poses are dead-reckoned from where you place them.'
+                    : 'Fast 2D kinematics.'
               }
             >
               <ToggleGroup
@@ -224,17 +346,90 @@ function NewMissionForm({session, onDone}: {session: SessionView | null; onDone:
                   if (!next) return;
                   setBackend(next);
                   if (next === 'mujoco') setAgents(a => Math.min(a, MAX_MUJOCO_AGENTS));
+                  if (next === 'real' && robotModels.models.some(m => m.id === 'masterpi')) setEmbodiment('masterpi');
                 }}
               >
-                <ToggleGroupItem value="sim2d" className="flex-1">
-                  2D
-                </ToggleGroupItem>
-                <ToggleGroupItem value="mujoco" className="flex-1">
-                  MuJoCo
-                </ToggleGroupItem>
+                {Object.entries(SIMULATORS).map(([value, {label}]) => (
+                  <ToggleGroupItem key={value} value={value} className="flex-1">
+                    {label}
+                  </ToggleGroupItem>
+                ))}
               </ToggleGroup>
             </Field>
           </Group>
+
+          {isReal && (
+            <Group title="Connect robots">
+              <p className="text-xs text-muted-foreground">
+                Each robot&apos;s bridge address, in ant order (default port {DEFAULT_PORT}). Set robots up once
+                with <code className="font-mono">deploy/deploy_swarm.sh</code>. Testing sends only a stop
+                command, so wheels never move.
+              </p>
+              <ul className="flex flex-col gap-2">
+                {robotRows.map((r, i) => {
+                  const status = probeLabel(r.address.trim() ? probes[addressKey(r.address)] : undefined);
+                  return (
+                    <li key={r.id} className="grid grid-cols-[3.5rem_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1">
+                      <label htmlFor={`robot-${r.id}`} className="font-mono text-xs text-muted-foreground">
+                        ant_{i}
+                      </label>
+                      <Input
+                        id={`robot-${r.id}`}
+                        className="h-8 font-mono"
+                        placeholder="192.168.1.41"
+                        spellCheck={false}
+                        autoComplete="off"
+                        value={r.address}
+                        onChange={e => setRowAddress(r.id, e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter') void testConnection();
+                        }}
+                      />
+                      <IconButton label={`Remove ant_${i}`} onClick={() => removeRow(r.id)}>
+                        <X />
+                      </IconButton>
+                      {r.address.trim() && (
+                        <p className="col-start-2 flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+                          <StatusDot variant={status.variant} label={status.text} />
+                          <span className="truncate">{status.text}</span>
+                        </p>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+              <div className="flex flex-wrap gap-2">
+                <Button variant="outline" size="sm" onClick={() => addRobot()} disabled={robotRows.length >= MAX_AGENTS}>
+                  <Plus />
+                  Add robot
+                </Button>
+                <Button size="sm" onClick={() => void testConnection()} disabled={!addresses.length || isProbing}>
+                  {isProbing ? <Loader2 className="animate-spin" /> : <Radio />}
+                  {isProbing ? 'Testing…' : 'Test connection'}
+                </Button>
+              </div>
+              {unlisted.length > 0 && (
+                <Field label="Calibrated robots" description="From calibration.json. Click to add.">
+                  <div className="flex flex-wrap gap-2">
+                    {unlisted.map(k => (
+                      <Button
+                        key={k.address}
+                        variant="secondary"
+                        size="sm"
+                        className="font-mono"
+                        title={k.note}
+                        onClick={() => addRobot(k.address)}
+                      >
+                        <Plus />
+                        {k.address}
+                      </Button>
+                    ))}
+                  </div>
+                </Field>
+              )}
+              {robotProblem && <p className="text-xs text-destructive">{robotProblem}</p>}
+            </Group>
+          )}
 
           <Group title="Robot model">
             <Field label="Model" description={model?.description}>
@@ -313,6 +508,44 @@ function NewMissionForm({session, onDone}: {session: SessionView | null; onDone:
                 </Select>
               </Field>
             )}
+            <div className="grid grid-cols-3 gap-3">
+              <NumberField
+                label="Width (m)"
+                value={isArenaEditable ? width : arena.width}
+                min={MIN_ARENA_M}
+                max={MAX_ARENA_M}
+                step={0.1}
+                onChange={setWidth}
+                isDisabled={!isArenaEditable}
+              />
+              <NumberField
+                label="Height (m)"
+                value={isArenaEditable ? height : arena.height}
+                min={MIN_ARENA_M}
+                max={MAX_ARENA_M}
+                step={0.1}
+                onChange={setHeight}
+                isDisabled={!isArenaEditable}
+              />
+              <NumberField
+                label="Grid (cm)"
+                value={isArenaEditable ? gridCm : Number((arena.resolution * 100).toFixed(1))}
+                min={MIN_GRID_CM}
+                max={MAX_GRID_CM}
+                step={1}
+                onChange={setGridCm}
+                isDisabled={!isArenaEditable}
+              />
+            </div>
+            <p className={isArenaTooFine ? 'text-xs text-destructive' : 'text-xs text-muted-foreground'}>
+              {isArenaTooFine
+                ? `${cells.toLocaleString()} grid cells is too many (max ${MAX_ARENA_CELLS.toLocaleString()}): use a coarser grid.`
+                : isArenaEditable
+                  ? `Arena size, origin bottom-left. ${cells.toLocaleString()} cells.${isReal ? ' Measure the real floor; robots start in a column along the left edge.' : ''}`
+                  : mapSource === 'environment'
+                    ? 'Set by the saved environment. Choose Blank or Draw to set a new size.'
+                    : 'Keeps the current map’s size. Choose Blank or Draw to set a new size.'}
+            </p>
             <NumberField
               label="Random obstacles"
               description="Added to the map with the seed above."
@@ -392,11 +625,16 @@ function NewMissionForm({session, onDone}: {session: SessionView | null; onDone:
               </div>
             ))}
           </dl>
+          {isReal && (
+            <p className="border-t pt-4 text-sm text-muted-foreground">
+              After you start, place each robot at the start shown in the toast and the Missions panel,
+              facing right (+x). Positions are dead-reckoned from there.
+            </p>
+          )}
           {isHardware && (
             <p className="border-t pt-4 text-sm text-muted-foreground">
-              Driving real robots: this session can&apos;t be replaced or replayed. To change robots or
-              the map, stop Anthill (Ctrl+C) and start it again. Saving the current map as an
-              environment still works.
+              Driving real robots: starting a new mission stops them first. Saved missions can&apos;t be
+              replayed while robots are connected.
             </p>
           )}
           {missions.length > 0 && !isHardware && (
@@ -425,10 +663,10 @@ function NewMissionForm({session, onDone}: {session: SessionView | null; onDone:
         <Button
           size="lg"
           onClick={start}
-          disabled={busy === 'new_session' || !session || needsEnvironment || isHardware}
+          disabled={busy === 'new_session' || !session || needsEnvironment || isArenaTooFine || !!robotProblem}
         >
           {busy === 'new_session' ? <Loader2 className="animate-spin" /> : <Play />}
-          {mapSource === 'draw' ? 'Draw map and start' : 'Start mission'}
+          {mapSource === 'draw' ? 'Draw map and start' : isReal ? 'Connect and start' : 'Start mission'}
         </Button>
       </DialogFooter>
       {confirmDialog}
@@ -452,7 +690,7 @@ export function NewMissionDialog({
           <p className="font-mono text-[11px] tracking-wider text-primary uppercase">Simulation · New mission</p>
           <DialogTitle className="text-2xl font-bold tracking-tight">Set up your colony</DialogTitle>
           <DialogDescription>
-            Choose the robots, simulator and world, then start. The current session keeps running if you close this.
+            Choose simulated or real robots and size the arena, then start. The current session keeps running if you close this.
           </DialogDescription>
         </DialogHeader>
         <NewMissionForm session={session} onDone={() => onOpenChange(false)} />

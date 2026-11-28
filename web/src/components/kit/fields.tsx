@@ -39,6 +39,7 @@ export function NumberField({
   max,
   step = 1,
   isInteger = false,
+  isDisabled = false,
   description,
   className,
 }: {
@@ -49,6 +50,7 @@ export function NumberField({
   max?: number;
   step?: number;
   isInteger?: boolean;
+  isDisabled?: boolean;
   description?: ReactNode;
   className?: string;
 }) {
@@ -74,6 +76,7 @@ export function NumberField({
         min={min}
         max={max}
         step={step}
+        disabled={isDisabled}
         onChange={e => setDraft(e.target.value)}
         onBlur={e => commit(e.target.value)}
         onKeyDown={e => {

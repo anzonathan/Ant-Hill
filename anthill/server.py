@@ -18,6 +18,8 @@ The React frontend lives in `web/` and is built into `anthill/web_dist/`
     GET  /api/missions    saved missions in the mission folder
     GET  /api/environments  saved environments (named maps) to start sessions from
     GET  /api/missions/{file}  one saved mission file (download)
+    GET  /api/robots      robot addresses known from calibration.json
+    POST /api/robots/probe  {"robots": [...]} checks each bridge answers (zero-velocity only)
     WS   /api/ws          pushes every new snapshot as JSON
 
 `SimHub` holds the shared state; it is thread-safe so the simulation loop can run in
@@ -168,6 +170,7 @@ class SimHub:
         self._teleop_lock = threading.Lock()
         self.mission_dir = Path(DEFAULT_MISSION_DIR)
         self.environment_dir = Path(DEFAULT_ENVIRONMENT_DIR)
+        self.calibration_file = Path("calibration.json")
         # Set by the run loop; serves per-task replay data.
         self.task_history: TaskHistory | None = None
 
@@ -360,6 +363,10 @@ class TeleopRequest(BaseModel):
     keys: list[str] = []
 
 
+class ProbeRequest(BaseModel):
+    robots: list[str] = []
+
+
 class WorldRequest(BaseModel):
     world: dict[str, Any] | None = None
 
@@ -422,6 +429,39 @@ def create_app(hub: SimHub, web_dist: Path | None = None) -> FastAPI:
         except ValueError as exc:
             return JSONResponse({"response": str(exc)}, status_code=400)
         return JSONResponse({"response": f"added {model.label}", "model": model.to_dict()})
+
+    @app.get("/api/robots")
+    def robots() -> JSONResponse:
+        from anthill.backends.real import load_calibration_file
+
+        try:
+            known = load_calibration_file(hub.calibration_file)
+        except ValueError as exc:
+            return JSONResponse({"robots": [], "error": str(exc)})
+        return JSONResponse(
+            {
+                "robots": [
+                    {"address": k, "note": str(v.get("note", ""))} for k, v in known.items()
+                ],
+                "calibration_file": str(hub.calibration_file),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/robots/probe")
+    async def probe(req: ProbeRequest) -> JSONResponse:
+        from anthill.backends.real import probe_robots
+
+        if not req.robots or len(req.robots) > 32:
+            return JSONResponse({"response": "send 1 to 32 robot addresses"}, status_code=400)
+        _, state = hub.snapshot()
+        live = state.get("links") or {}
+        skip = {str(v.get("address")): v for v in live.values() if isinstance(v, dict)}
+        try:
+            results = await run_in_threadpool(probe_robots, req.robots, skip)
+        except ValueError as exc:
+            return JSONResponse({"response": str(exc)}, status_code=400)
+        return JSONResponse({"robots": results})
 
     @app.post("/api/teleop")
     def teleop(req: TeleopRequest) -> JSONResponse:

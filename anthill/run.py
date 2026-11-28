@@ -56,6 +56,8 @@ class RunConfig:
     robots: list[str] = field(default_factory=list)
     # backend "real": per-robot calibration keyed by "host:port" (calibration.json).
     calibration: dict[str, dict] = field(default_factory=dict)
+    # Where real robots started from the web app's New mission dialog read calibration.
+    calibration_file: str = "calibration.json"
 
 
 def run_swarm(cfg: RunConfig, world: GridWorld | None = None) -> dict:
@@ -125,7 +127,11 @@ def run_swarm(cfg: RunConfig, world: GridWorld | None = None) -> dict:
 
     hub = viewer.hub
     runner = MissionRunner(
-        hub, cfg.mission_dir, run_id=run_id, show_mujoco_window=cfg.mujoco_window
+        hub,
+        cfg.mission_dir,
+        run_id=run_id,
+        show_mujoco_window=cfg.mujoco_window,
+        calibration_file=cfg.calibration_file,
     )
     try:
         if cfg.mission:

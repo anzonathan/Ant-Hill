@@ -374,6 +374,86 @@ class RealBackend:
                 self._send(link, 0.0, 0.0)
 
 
+def probe_robots(
+    robots: list[str], skip: Mapping[str, Mapping[str, Any]] | None = None, timeout: float = 1.2
+) -> list[dict[str, Any]]:
+    """Check each bridge answers, sending only a zero-velocity command (the wheels never move).
+
+    `skip` maps "host:port" to the live link status of robots the current session already
+    drives; they are reported from that status rather than sent a stop that would halt them.
+    Returns one `{address, ok, battery_v, sonar_m, live, error}` per robot, in order.
+    """
+    skip = skip or {}
+    results: dict[str, dict[str, Any]] = {}
+    targets: dict[tuple[str, int], str] = {}
+    for spec in robots:
+        key = address_key(spec)
+        result: dict[str, Any] = {
+            "address": key,
+            "ok": False,
+            "battery_v": None,
+            "sonar_m": None,
+            "live": False,
+            "error": None,
+        }
+        results[key] = result
+        if key in skip:
+            link = skip[key]
+            result.update(
+                ok=bool(link.get("connected")),
+                live=True,
+                battery_v=link.get("battery_v"),
+                sonar_m=link.get("sonar_m"),
+                error=None if link.get("connected") else "in this session, but not answering",
+            )
+            continue
+        try:
+            host, port = parse_address(spec)
+            targets[(socket.gethostbyname(host), port)] = key
+        except (ValueError, OSError) as exc:
+            result["error"] = f"cannot resolve: {exc}"
+    if targets:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(0.1)
+        msg = json.dumps({"v": 0, "w": 0, "seq": 1}).encode()
+        pending = set(targets)
+        deadline = time.monotonic() + timeout
+        next_send = 0.0
+        try:
+            while pending and time.monotonic() < deadline:
+                if time.monotonic() >= next_send:  # UDP may drop: resend every 0.3 s
+                    for addr in pending:
+                        try:
+                            sock.sendto(msg, addr)
+                        except OSError as exc:
+                            results[targets[addr]]["error"] = str(exc)
+                    next_send = time.monotonic() + 0.3
+                try:
+                    data, addr = sock.recvfrom(4096)
+                    reply = json.loads(data.decode())
+                except (TimeoutError, BlockingIOError):
+                    continue
+                except (OSError, ValueError, UnicodeDecodeError):
+                    continue  # ICMP unreachable or garbage: keep waiting for the others
+                if addr not in pending:
+                    continue
+                pending.discard(addr)
+                bat, rng = reply.get("battery"), reply.get("range")
+                results[targets[addr]].update(
+                    ok=True,
+                    error=None,
+                    battery_v=float(bat) if isinstance(bat, (int, float)) and bat > 0 else None,
+                    sonar_m=float(rng) if isinstance(rng, (int, float)) and rng > 0 else None,
+                )
+        finally:
+            sock.close()
+        for addr in pending:
+            results[targets[addr]]["error"] = results[targets[addr]]["error"] or (
+                f"no reply on UDP {addr[1]}: is the robot on and the bridge running?"
+            )
+    return [results[address_key(spec)] for spec in robots]
+
+
 START_MARGIN = 0.10  # m of clearance between a robot's footprint and the map edge / its neighbour
 
 

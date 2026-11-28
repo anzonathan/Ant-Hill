@@ -17,7 +17,9 @@ Modelled on the shadcn `dashboard-01` block (same as the Anthill website demo):
   `StatStrip`, the map card beside the active view's panel card, and `FleetTable` below.
   Cmd/Ctrl+B folds the sidebar.
 - `src/components/new-mission-dialog.tsx`: the near-full-screen New mission dialog. It opens
-  once when the simulator first answers, and from the sidebar's New session button.
+  once when the simulator first answers, and from the sidebar's New session button. It sets
+  the simulator (2D, MuJoCo, or Real robots with per-robot addresses and **Test connection**)
+  and the arena size (width, height, grid) for Blank and Draw maps.
 - `src/lib/views.ts`: the **Simulation** views listed in the sidebar — Overview, Timeline, Missions,
   Replay, Drive, Map editor (only while drawing). New features get a view here.
 - `src/components/app-sidebar.tsx`, `dashboard-header.tsx`, `stat-strip.tsx`, `fleet-table.tsx`:
