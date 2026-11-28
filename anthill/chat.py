@@ -307,7 +307,9 @@ def _status_after(result: dict[str, Any], retry: bool = True) -> str:
 # removed from chat history so the model cannot copy them and fake a successful move.
 _STATUS_LINE = re.compile(r"^\s*(Target: |Working out path|Stopping |Running |✓ |✗ |Done: )")
 # Signs the model wrote a robot action as text instead of calling a tool.
-_FAKE_ACTION = re.compile(r"(✓|heading to \(|Working out path)")
+_FAKE_ACTION = re.compile(
+    r"(✓|heading to \(|Working out path|\bmove_robot\b|\bstop_robot\b)"
+)
 _ROBOT_MENTION = re.compile(r"\bant[\s_-]*(\d+)\b", re.IGNORECASE)
 
 
@@ -428,6 +430,7 @@ class OperatorAgent:
         use_tools = execute is not None
         call_counter = 0
         reprompt = False
+        fake_retried = False
         try:
             for round_no in range(1, MAX_TOOL_ROUNDS + 1):
                 rec = _RoundRecord(turn_id, round_no, reprompt, list(messages))
@@ -500,7 +503,26 @@ class OperatorAgent:
                     self._log_call(rec)
 
                 if not ordered or execute is None:
-                    if execute is not None and _FAKE_ACTION.search("".join(rec.content)):
+                    fake = execute is not None and _FAKE_ACTION.search("".join(rec.content))
+                    if fake and not fake_retried and round_no < MAX_TOOL_ROUNDS:
+                        self._log("fake_action_retry", call_id=rec.call_id, turn_id=turn_id)
+                        fake_retried = True
+                        messages.append(
+                            {"role": "assistant", "content": "".join(rec.content) or None}
+                        )
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "You described a robot action but did not call a tool, "
+                                    "so nothing moved. Call move_robot or stop_robot now with "
+                                    "valid JSON arguments. Do not describe the action."
+                                ),
+                            }
+                        )
+                        reprompt = True
+                        continue
+                    if fake:
                         self._log("fake_action", call_id=rec.call_id, turn_id=turn_id)
                         yield {
                             "type": "notice",

@@ -1,0 +1,16 @@
+{
+  "10.249.116.109:9100": {
+    "angular_scale": 1.0,
+    "linear_scale": 0.111,
+    "max_speed": 0.3,
+    "note": "2026-11-28: supply 7.5 V; drove 5 of 45 cm, +0 cm sideways; spun 360 of 360 deg",
+    "turn_sign": 1
+  },
+  "10.249.116.97:9100": {
+    "angular_scale": 1.0,
+    "linear_scale": 0.667,
+    "max_speed": 0.3,
+    "note": "2026-11-28: supply 7.9 V; drove 30 of 45 cm, +0 cm sideways; spun 360 of 360 deg",
+    "turn_sign": 1
+  }
+}

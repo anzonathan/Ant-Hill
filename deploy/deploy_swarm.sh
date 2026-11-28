@@ -54,7 +54,7 @@ for host in "$@"; do
       sudo systemctl daemon-reload
       sudo systemctl disable --now masterpi.service 2>/dev/null || true
       # an older hand-started copy of the server holds the UDP port
-      sudo pkill -f "python3 /home/pi/masterpi_server.py" 2>/dev/null || true
+      sudo pkill -f "[p]ython3 /home/pi/masterpi_server.py" 2>/dev/null || true
       sudo systemctl enable motors_off_at_boot.service anthill-bridge.service >/dev/null
       sudo systemctl restart anthill-bridge.service
       sleep 6

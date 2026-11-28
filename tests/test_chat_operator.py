@@ -415,7 +415,7 @@ def test_tool_call_on_unknown_robot_is_not_executed_or_retried() -> None:
 def test_fake_status_lines_are_flagged_and_kept_out_of_history() -> None:
     class _Fakes(_FakeCompletions):
         def create(self, **kwargs: Any) -> list[dict[str, Any]]:
-            self.calls.append(kwargs)
+            self.calls.append({**kwargs, "messages": list(kwargs["messages"])})
             text = "Target: ant_2 → (1, 1)\nWorking out path…\n✓ ant_2 heading to (1.00, 1.00)"
             return [{"choices": [{"delta": {"content": text}}]}]
 
@@ -432,5 +432,9 @@ def test_fake_status_lines_are_flagged_and_kept_out_of_history() -> None:
     events = list(agent.stream("move ant 2", _FOUR_ANTS, history=history, execute=lambda n, a: {}))
     notices = [e["message"] for e in events if e["type"] == "notice"]
     assert notices and "did not call a tool" in notices[0]
-    sent = client.chat.completions.calls[0]["messages"]
-    assert [m["role"] for m in sent] == ["system", "user", "user"]  # status-only reply dropped
+    assert len(client.chat.completions.calls) == 2  # one bounded retry, then give up
+    first = client.chat.completions.calls[0]["messages"]
+    assert [m["role"] for m in first] == ["system", "user", "user"]  # status-only reply dropped
+    retry = client.chat.completions.calls[1]["messages"]
+    assert retry[-1]["role"] == "user" and "did not call a tool" in retry[-1]["content"]
+    assert retry[-2]["role"] == "assistant"
