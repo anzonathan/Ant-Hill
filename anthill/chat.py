@@ -111,6 +111,7 @@ class _StreamingClient(Protocol):
     """The part of `openai.OpenAI` this module uses."""
 
     chat: Any
+    models: Any
 
 
 def _get(obj: Any, key: str) -> Any:

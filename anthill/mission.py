@@ -48,6 +48,8 @@ class SessionConfig:
     seed: int = 42
     goal_tol: float = 0.15
     collision_mode: str = "slide"
+    # "sim2d" (kinematic, fast) or "mujoco" (3D physics). Older missions omit it.
+    backend: str = "sim2d"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -62,6 +64,7 @@ class SessionConfig:
                 seed=int(data.get("seed", 42)),
                 goal_tol=float(data.get("goal_tol", 0.15)),
                 collision_mode=str(data.get("collision_mode", "slide")),
+                backend=str(data.get("backend", "sim2d")),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"malformed session config: {exc}") from exc

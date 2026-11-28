@@ -43,7 +43,18 @@ def _find_model_file(embodiment: Embodiment) -> tuple[Path | None, str]:
     return None, "none"
 
 
+_URDF_CACHE: dict[tuple[str, float], str] = {}
+
+
 def _compile_urdf_to_mjcf(urdf_path: Path) -> str:
+    """Compile URDF to MJCF XML, once per file version (compiling a mesh-heavy URDF is slow)."""
+    key = (str(urdf_path.resolve()), urdf_path.stat().st_mtime)
+    if key not in _URDF_CACHE:
+        _URDF_CACHE[key] = _compile_urdf_uncached(urdf_path)
+    return _URDF_CACHE[key]
+
+
+def _compile_urdf_uncached(urdf_path: Path) -> str:
     """Compile URDF to MJCF XML string using MuJoCo."""
     try:
         import mujoco

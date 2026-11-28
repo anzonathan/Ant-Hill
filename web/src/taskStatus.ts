@@ -1,8 +1,7 @@
 // Display helpers for task states.
 
+import type {DotVariant} from './components/kit/status-dot';
 import type {TaskEventView} from './types';
-
-type DotVariant = 'success' | 'warning' | 'error' | 'accent' | 'neutral';
 
 export function statusVariant(status: TaskEventView['status']): DotVariant {
   switch (status) {

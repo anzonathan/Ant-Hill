@@ -50,6 +50,8 @@ export type SimState = {
   cancellable?: boolean;
   /** The current mission session (web app runs only). */
   session?: SessionView;
+  /** Robots currently driven by the keyboard. */
+  teleop?: string[];
 };
 
 export type Checkpoint = {id: number; step: number; sim_time: number; label: string};
@@ -79,7 +81,7 @@ export type SessionView = {
   saved_file: string | null;
   is_dirty: boolean;
   notice: string | null;
-  config: {agents: number; embodiment: string; seed: number};
+  config: {agents: number; embodiment: string; seed: number; backend?: 'sim2d' | 'mujoco'};
 };
 
 export type MissionSummary = {

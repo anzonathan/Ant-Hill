@@ -15,23 +15,17 @@ from __future__ import annotations
 import copy
 import math
 import time
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from anthill.backends.base import Backend
 from anthill.backends.sim2d import Sim2DBackend
+from anthill.control.teleop import Drive, PressTeleop
 from anthill.core.ant import Ant
-from anthill.core.embodiment import Embodiment
 from anthill.core.task import Task, TaskStatus
 from anthill.core.types import AntState, BodyCommand, Pose
-from anthill.embodiments import (
-    make_diff_drive_robot,
-    make_kiwi_robot,
-    make_mecanum_robot,
-    make_point_robot,
-)
 from anthill.mission import (
     Checkpoint,
     Mission,
@@ -42,6 +36,7 @@ from anthill.mission import (
 )
 from anthill.planning.astar import _astar_grid
 from anthill.planning.astar import plan as plan_astar
+from anthill.robots import is_known, make_embodiment
 from anthill.server import SimHub
 from anthill.skills.navigate import NavigateSkill
 from anthill.task_history import TaskHistory
@@ -53,13 +48,6 @@ from anthill.worlds.builder import (
     world_to_dict,
 )
 from anthill.worlds.grid import GridWorld
-
-EMBODIMENT_FACTORIES: dict[str, Callable[[], Embodiment]] = {
-    "point": make_point_robot,
-    "kiwi": make_kiwi_robot,
-    "diff": make_diff_drive_robot,
-    "mecanum": make_mecanum_robot,
-}
 
 MAX_AGENTS = 32
 MAX_RANDOM_OBSTACLES = 60
@@ -81,22 +69,36 @@ def sample_free_cells(
     return [world.cell_to_world(int(r), int(c)) for r, c in free[idx]]
 
 
+BACKENDS = ("sim2d", "mujoco")
+MAX_MUJOCO_AGENTS = 8  # mesh-heavy robots; more makes each tick too slow on a laptop
+
+
+def _make_backend(config: SessionConfig) -> Backend:
+    if config.backend == "sim2d":
+        return Sim2DBackend(collision_mode=config.collision_mode)  # type: ignore[arg-type]
+    if config.backend == "mujoco":
+        from anthill.backends.mujoco_backend import MuJoCoBackend, is_mujoco_available
+
+        if not is_mujoco_available():
+            raise ValueError("the MuJoCo backend needs mujoco: uv sync --extra mujoco")
+        # Headless: the window is a separate MuJoCoWindow, so keyframe copies stay cheap.
+        return MuJoCoBackend(headless=True)
+    raise ValueError(f"unknown backend '{config.backend}'. Choose from: {', '.join(BACKENDS)}")
+
+
 def build_session(config: SessionConfig) -> LiveSim:
     """Step 0 of a session: spawn robots at seeded starts and assign seeded goals."""
-    if config.embodiment not in EMBODIMENT_FACTORIES:
-        raise ValueError(
-            f"unknown embodiment '{config.embodiment}'. "
-            f"Choose from: {', '.join(EMBODIMENT_FACTORIES)}"
-        )
     if not 1 <= config.agents <= MAX_AGENTS:
         raise ValueError(f"agents must be between 1 and {MAX_AGENTS}")
+    if config.backend == "mujoco" and config.agents > MAX_MUJOCO_AGENTS:
+        raise ValueError(f"MuJoCo sessions support at most {MAX_MUJOCO_AGENTS} robots")
+    emb = make_embodiment(config.embodiment)  # raises ValueError for unknown models
     # Always build from the dict so a replay sees exactly the recorded world.
     world = world_from_dict(config.world)
-    backend = Sim2DBackend(collision_mode=config.collision_mode)  # type: ignore[arg-type]
+    backend = _make_backend(config)
     backend.reset(world, seed=config.seed)
     rng = np.random.default_rng(config.seed)
 
-    emb = EMBODIMENT_FACTORIES[config.embodiment]()
     footprint = emb.footprint_radius
     free_pts = sample_free_cells(world, config.agents, footprint, rng)
     starts = free_pts[: config.agents]
@@ -127,7 +129,7 @@ class LiveSim:
     def __init__(
         self,
         world: GridWorld,
-        backend: Sim2DBackend,
+        backend: Backend,
         ants: list[Ant],
         footprint: float,
         goal_tol: float,
@@ -151,6 +153,8 @@ class LiveSim:
         self._n_cmd = 0
         # name -> (step, x, y) of the last time the ant made progress; see _unstick.
         self._progress: dict[str, tuple[int, float, float]] = {}
+        # Robots under keyboard control, with their current drive (see anthill.control).
+        self.teleop: dict[str, Drive] = {}
 
     # -- task bookkeeping ---------------------------------------------------
     def assign(
@@ -219,7 +223,40 @@ class LiveSim:
             return self._move(args)
         if name == "stop_robot":
             return self._stop(args)
+        if name == "drive_robot":  # keyboard teleop; not an LLM tool
+            return self._drive(args)
         raise ValueError(f"unknown tool '{name}'")
+
+    def _drive(self, args: dict) -> dict:
+        """Keyboard teleop: hold a drive command (fractions of top speed) until changed.
+
+        A non-zero drive cancels the robot's task, so the keyboard always wins. A zero
+        drive hands the robot back: it stands still until the next command.
+        """
+        ant = self._robot(args.get("robot"))
+        try:
+            drive = Drive.clipped(
+                float(args.get("forward", 0.0)),
+                float(args.get("left", 0.0)),
+                float(args.get("turn", 0.0)),
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("forward, left and turn must be numbers") from exc
+        if drive.is_stop:
+            self.teleop.pop(ant.name, None)
+            return {
+                "detail": f"{ant.name} released by keyboard",
+                "task_id": None,
+                "agent_ids": [ant.name],
+            }
+        if ant.name in self.ant_task or ant.active_skill is not None:
+            self._cancel(ant.name, "taken over by keyboard")
+        self.teleop[ant.name] = drive
+        return {
+            "detail": f"{ant.name} under keyboard control",
+            "task_id": None,
+            "agent_ids": [ant.name],
+        }
 
     def _robot(self, value: object) -> Ant:
         robot = str(value or "").strip()
@@ -301,6 +338,7 @@ class LiveSim:
 
     def _move(self, args: dict) -> dict:
         ant = self._robot(args.get("robot"))
+        self.teleop.pop(ant.name, None)  # a chat command takes the robot back
         try:
             x, y = float(args["x"]), float(args["y"])
         except (KeyError, TypeError, ValueError) as exc:
@@ -337,6 +375,7 @@ class LiveSim:
         cancelled = [self.ant_task[n].id for n in names if n in self.ant_task]
         for name in names:
             self._cancel(name, "stopped by stop_robot")
+            self.teleop.pop(name, None)
         return {
             "detail": f"stopped {', '.join(names)}",
             "task_id": ",".join(cancelled) or None,
@@ -428,7 +467,10 @@ class LiveSim:
         for name in self.order:
             ant = self.ants[name]
             skill = ant.active_skill
-            if skill is not None and not skill.done():
+            drive = self.teleop.get(name)
+            if drive is not None:
+                commands[name] = drive.to_command(ant.embodiment)
+            elif skill is not None and not skill.done():
                 commands[name] = skill.step(ant, self.backend.get_observation(name))
             else:
                 commands[name] = BodyCommand()
@@ -465,7 +507,7 @@ class LiveSim:
             self._loop_start = time.perf_counter()
 
     def view_state(self) -> dict:
-        return build_view_state(
+        state = build_view_state(
             self.world,
             [self.ants[n] for n in self.order],
             self.tasks,
@@ -473,6 +515,8 @@ class LiveSim:
             self.steps,
             self.sim_time,
         )
+        state["teleop"] = [n for n in self.order if n in self.teleop]
+        return state
 
 
 class MissionRunner:
@@ -498,8 +542,14 @@ class MissionRunner:
         hub: SimHub,
         mission_dir: str | Path,
         run_id: str | None = None,
+        show_mujoco_window: bool = True,
     ) -> None:
         self.hub = hub
+        # MuJoCo sessions also open a native 3D window (see anthill.backends.mujoco_window).
+        self.show_mujoco_window = show_mujoco_window
+        self.window: Any = None
+        self._press: PressTeleop | None = None
+        self._window_notice_shown = False
         self.mission_dir = Path(mission_dir)
         self.run_id = run_id
         self.sim: LiveSim | None = None
@@ -573,6 +623,9 @@ class MissionRunner:
                 self._finish_new_session(world)
             self._pace(LiveSim.DT)
             return
+        for robot in self.hub.stale_teleop():
+            # The browser stopped sending (tab hidden, connection lost): stop the robot.
+            self.hub.enqueue("drive_robot", {"robot": robot, **Drive().as_args()})
         self._handle_tool_commands()
         if self.paused or self.sim is None:
             self.push()
@@ -626,7 +679,42 @@ class MissionRunner:
     def push(self) -> None:
         if self.sim is None or self.is_editing:
             return
+        self._sync_window()
         self.hub.set_state({**self.sim.view_state(), "session": self.session_view()})
+
+    # -- MuJoCo 3D window -------------------------------------------------------
+    def _sync_window(self) -> None:
+        assert self.sim is not None and self.mission is not None
+        if self.mission.config.backend != "mujoco" or not self.show_mujoco_window:
+            self.close_window()
+            return
+        if self.window is None:
+            from anthill.backends.mujoco_window import MuJoCoWindow
+
+            self.window = MuJoCoWindow(on_key=self._on_window_key)
+        if self._press is None or self._press.robots != self.sim.order:
+            self._press = PressTeleop(list(self.sim.order))
+        self.window.show(self.sim.backend, key=self.session_id)
+        if self.window.error and not self._window_notice_shown:
+            self._window_notice_shown = True
+            self.notice = self.window.error
+
+    def _on_window_key(self, keycode: int) -> None:
+        """A key pressed in the MuJoCo window (viewer thread): drive via the sim queue."""
+        press = self._press
+        if press is None:
+            return
+        before = press.robot
+        press.on_key(keycode)
+        if press.robot != before:  # Tab / 1-9 picked another robot: release the old one
+            self.hub.enqueue("drive_robot", {"robot": before, **Drive().as_args()})
+        self.hub.enqueue("drive_robot", {"robot": press.robot, **press.drive.as_args()})
+
+    def close_window(self) -> None:
+        if self.window is not None:
+            self.window.close()
+        self.window = None
+        self._press = None
 
     def session_view(self) -> dict[str, Any]:
         assert self.sim is not None and self.mission is not None
@@ -651,6 +739,7 @@ class MissionRunner:
             "config": {
                 "agents": mission.config.agents,
                 "embodiment": mission.config.embodiment,
+                "backend": mission.config.backend,
                 "seed": mission.config.seed,
             },
         }
@@ -830,8 +919,11 @@ class MissionRunner:
         except (TypeError, ValueError) as exc:
             raise ValueError("agents, seed, and random_obstacles must be integers") from exc
         embodiment = str(args.get("embodiment", current.embodiment if current else "point"))
-        if embodiment not in EMBODIMENT_FACTORIES:
-            raise ValueError(f"unknown embodiment '{embodiment}'")
+        if not is_known(embodiment):
+            raise ValueError(f"unknown robot model '{embodiment}'")
+        backend = str(args.get("backend", current.backend if current else "sim2d"))
+        if backend not in BACKENDS:
+            raise ValueError(f"backend must be one of: {', '.join(BACKENDS)}")
         if not 1 <= agents <= MAX_AGENTS:
             raise ValueError(f"agents must be between 1 and {MAX_AGENTS}")
         if not 0 <= obstacles <= MAX_RANDOM_OBSTACLES:
@@ -852,6 +944,7 @@ class MissionRunner:
             "agents": agents,
             "seed": seed,
             "embodiment": embodiment,
+            "backend": backend,
             "name": str(args.get("name") or "").strip() or None,
             "goal_tol": current.goal_tol if current else 0.15,
             "collision_mode": current.collision_mode if current else "slide",
@@ -873,6 +966,7 @@ class MissionRunner:
             seed=options["seed"],
             goal_tol=options["goal_tol"],
             collision_mode=options["collision_mode"],
+            backend=options["backend"],
         )
         self.start(config, name=options["name"])
 
@@ -896,6 +990,7 @@ class MissionRunner:
 
     def close(self) -> None:
         self.hub.controls_enabled = False
+        self.close_window()
 
 
 def _adjust_note(

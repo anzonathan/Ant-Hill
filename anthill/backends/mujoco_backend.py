@@ -11,6 +11,7 @@ import importlib
 import importlib.util
 import math
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -103,7 +104,12 @@ class _Robot:
 class MuJoCoBackend:
     """3D rigid-body physics backend powered by the official `mujoco` package."""
 
-    def __init__(self, substeps: int = 5, headless: bool = True) -> None:
+    def __init__(
+        self,
+        substeps: int = 5,
+        headless: bool = True,
+        key_callback: Callable[[int], None] | None = None,
+    ) -> None:
         if not is_mujoco_available():
             raise ImportError(
                 "MuJoCo backend selected, but 'mujoco' is not installed. "
@@ -113,6 +119,8 @@ class MuJoCoBackend:
             raise ValueError("substeps must be positive.")
         self.substeps = substeps
         self.headless = headless
+        # Called with a GLFW key code on each key press in the viewer (see anthill.control).
+        self.key_callback = key_callback
         self.world: GridWorld = GridWorld()
         self.seed: int | None = None
         self.model: Any = None
@@ -136,6 +144,7 @@ class MuJoCoBackend:
         self.model = None
         self.data = None
         self.viewer = None
+        self._needs_build = False
 
     def spawn(self, embodiment: Embodiment, name: str, pose: Pose) -> None:
         """Spawn a robot model into the MuJoCo scene."""
@@ -147,7 +156,13 @@ class MuJoCoBackend:
             pose=pose,
             sanitized=xml_name(name),
         )
-        self._build_model()
+        # Built on first use, so spawning N robots compiles the scene once, not N times.
+        self._needs_build = True
+
+    def _ensure_model(self) -> None:
+        if getattr(self, "_needs_build", False):
+            self._needs_build = False
+            self._build_model()
 
     def _build_model(self) -> None:
         mujoco = self._mujoco()
@@ -238,6 +253,7 @@ class MuJoCoBackend:
         """Step MuJoCo physics for `dt` seconds."""
         if dt <= 0.0:
             raise ValueError(f"dt must be positive, got {dt}")
+        self._ensure_model()
         if self.model is None or self.data is None:
             return
         mujoco = self._mujoco()
@@ -273,6 +289,7 @@ class MuJoCoBackend:
 
     def get_state(self, name: str) -> AntState:
         """Return base pose and joint state for robot `name`."""
+        self._ensure_model()
         robot = self._robots.get(name)
         if robot is None or self.model is None or self.data is None:
             raise KeyError(f"Unknown robot '{name}' in MuJoCoBackend.")
@@ -305,6 +322,7 @@ class MuJoCoBackend:
 
     def get_observation(self, name: str) -> Observation:
         """Return raycast ranges using `mujoco.mj_ray` for robot `name`."""
+        self._ensure_model()
         robot = self._robots.get(name)
         if robot is None or self.model is None or self.data is None:
             raise KeyError(f"Unknown robot '{name}' in MuJoCoBackend.")
@@ -346,6 +364,7 @@ class MuJoCoBackend:
 
     def check_collisions(self) -> list[Collision]:
         """Return contacts involving robots from `MjData.contact`."""
+        self._ensure_model()
         if self.model is None or self.data is None:
             return []
         collisions: list[Collision] = []
@@ -387,13 +406,16 @@ class MuJoCoBackend:
 
     def render(self) -> None:
         """Sync passive MuJoCo viewer or offscreen renderer."""
+        self._ensure_model()
         if self.headless or self.model is None or self.data is None:
             return
         if self.viewer is None:
             mujoco = self._mujoco()
             # Try different viewer APIs for compatibility
             if hasattr(mujoco, "viewer"):
-                self.viewer = mujoco.viewer.launch_passive(self.model, self.data)
+                self.viewer = mujoco.viewer.launch_passive(
+                    self.model, self.data, key_callback=self.key_callback
+                )
             else:
                 # Fallback for older mujoco versions - use glfw viewer
                 try:

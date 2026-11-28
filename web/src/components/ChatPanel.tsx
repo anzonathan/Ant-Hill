@@ -1,29 +1,41 @@
 // LLM operator chat: streams the model's reasoning, its tool calls (robot actions),
-// and its reply as they happen. Messages scroll inside a fixed-height panel.
+// and its reply as they happen. Messages scroll inside the panel; the view follows new
+// text unless you scroll up to read.
 
-import {useCallback, useEffect, useRef, useState, type CSSProperties} from 'react';
+import {useCallback, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent} from 'react';
+import {
+  ArrowUp,
+  Bot,
+  ChevronDown,
+  CircleAlert,
+  CircleCheck,
+  CircleX,
+  Lightbulb,
+  Loader2,
+  Square,
+  TriangleAlert,
+} from 'lucide-react';
+
+import {ChatMarkdown} from '@/components/kit/markdown';
+import {SectionTitle} from '@/components/kit/section';
+import {StatusDot} from '@/components/kit/status-dot';
+import {Button} from '@/components/ui/button';
+import {Collapsible, CollapsibleContent, CollapsibleTrigger} from '@/components/ui/collapsible';
+import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '@/components/ui/select';
+import {Tooltip, TooltipContent, TooltipTrigger} from '@/components/ui/tooltip';
+import {cn} from '@/lib/utils';
 
 import {
-  ChatComposer,
-  ChatLayout,
-  ChatMessage,
-  ChatMessageBubble,
-  ChatMessageList,
-  ChatToolCalls,
-} from '@astryxdesign/core/Chat';
-import type {ChatToolCallItem} from '@astryxdesign/core/Chat';
-import {Collapsible} from '@astryxdesign/core/Collapsible';
-import {EmptyState} from '@astryxdesign/core/EmptyState';
-import {Icon} from '@astryxdesign/core/Icon';
-import {Stack} from '@astryxdesign/core/Layout';
-import {Markdown} from '@astryxdesign/core/Markdown';
-import {Selector} from '@astryxdesign/core/Selector';
-import {StatusDot} from '@astryxdesign/core/StatusDot';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {LightBulbIcon} from '@heroicons/react/24/outline';
-
-import {fetchLlmModels, setLlmModel, streamChat, type ChatEvent, type ChatTurn} from '../api';
+  fetchLlmModels,
+  LLM_MODEL_EVENT,
+  setLlmModel,
+  streamChat,
+  type ChatEvent,
+  type ChatTurn,
+} from '../api';
 import type {LlmStatus} from '../types';
+
+const EXAMPLES = ['send ant_0 to (10, 6)', 'stop all robots', 'which agents are idle?'];
 
 type ToolCall = {
   id: string;
@@ -52,13 +64,26 @@ type AssistantMessage = {
 
 type Message = UserMessage | AssistantMessage;
 
-const styles: Record<string, CSSProperties> = {
-  // Same sizing the Astryx ai-chat template gives ChatLayout: fill the panel and
-  // scroll inside it, so the composer stays put and older messages scroll up.
-  chatLayout: {flex: 1, minHeight: 0},
-  // Thinking scrolls inside a fixed-height box instead of growing the chat.
-  reasoningBox: {maxHeight: 160, overflowY: 'auto', overscrollBehavior: 'contain'},
+type ChatStore = {messages: Message[]; isSending: boolean};
+let chat: ChatStore = {messages: [], isSending: false};
+const chatListeners = new Set<() => void>();
+const chatAbort: {current: AbortController | null} = {current: null};
+const chatNextId = {current: 1};
+const subscribe = (fn: () => void) => {
+  chatListeners.add(fn);
+  return () => chatListeners.delete(fn);
 };
+const getChat = () => chat;
+function emit(next: ChatStore) {
+  chat = next;
+  chatListeners.forEach(fn => fn());
+}
+function setChatMessages(update: Message[] | ((list: Message[]) => Message[])) {
+  emit({...chat, messages: typeof update === 'function' ? update(chat.messages) : update});
+}
+function setChatSending(isSending: boolean) {
+  emit({...chat, isSending});
+}
 
 /** Keeps a scroll box pinned to its newest text unless the user scrolled up to read. */
 function useFollowScroll(text: string) {
@@ -66,13 +91,18 @@ function useFollowScroll(text: string) {
   const isPinned = useRef(true);
   useEffect(() => {
     const el = ref.current;
+    if (!el) return;
+    const onScroll = () => {
+      isPinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+    };
+    el.addEventListener('scroll', onScroll, {passive: true});
+    return () => el.removeEventListener('scroll', onScroll);
+  }, []);
+  useEffect(() => {
+    const el = ref.current;
     if (el && isPinned.current) el.scrollTop = el.scrollHeight;
   }, [text]);
-  const onScroll = () => {
-    const el = ref.current;
-    if (el) isPinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
-  };
-  return {ref, onScroll};
+  return ref;
 }
 
 function llmIndicator(status: LlmStatus | null) {
@@ -92,17 +122,6 @@ function toolTarget(call: ToolCall): string {
   if (call.name === 'move_robot') return `${robot} → (${num(call.args.x)}, ${num(call.args.y)})`;
   if (call.name === 'stop_robot') return robot;
   return JSON.stringify(call.args);
-}
-
-function toToolItems(tools: ToolCall[]): ChatToolCallItem[] {
-  return tools.map(call => ({
-    key: call.id,
-    name: call.name,
-    target: toolTarget(call),
-    status: call.status,
-    errorMessage: call.status === 'error' ? call.detail : undefined,
-    resultDetail: call.status === 'complete' && call.detail ? call.detail : undefined,
-  }));
 }
 
 function applyEvent(msg: AssistantMessage, event: ChatEvent): AssistantMessage {
@@ -155,29 +174,67 @@ function ReasoningBlock({
 }) {
   const isThinking = message.isStreaming && message.reasoningMs === null;
   const isOpen = message.isReasoningOpen ?? isThinking;
-  const {ref: reasoningRef, onScroll: onReasoningScroll} = useFollowScroll(message.reasoning);
+  const reasoningRef = useFollowScroll(message.reasoning);
   const label = isThinking
     ? 'Thinking…'
     : `Thought for ${((message.reasoningMs ?? 0) / 1000).toFixed(1)} s`;
   return (
-    <Collapsible
-      isOpen={isOpen}
-      onOpenChange={onToggle}
-      chevronPosition="end"
-      trigger={
-        <Stack direction="horizontal" gap={1.5} align="center">
-          <Icon icon={LightBulbIcon} size="sm" color={isThinking ? 'accent' : 'secondary'} />
-          <Text type="supporting">{label}</Text>
-        </Stack>
-      }>
-      <div ref={reasoningRef} onScroll={onReasoningScroll} style={styles.reasoningBox}>
-        <Text as="div" type="supporting" display="block">
-          <Markdown density="compact" isStreaming={isThinking}>
-            {message.reasoning}
-          </Markdown>
-        </Text>
-      </div>
+    <Collapsible open={isOpen} onOpenChange={onToggle}>
+      <CollapsibleTrigger className="group flex items-center gap-1.5 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
+        <Lightbulb className={cn('size-3.5', isThinking && 'text-primary motion-safe:animate-pulse')} />
+        {label}
+        <ChevronDown className="size-3.5 transition-transform duration-200 group-data-[state=open]:rotate-180" />
+      </CollapsibleTrigger>
+      <CollapsibleContent className="overflow-hidden data-[state=closed]:animate-collapsible-up data-[state=open]:animate-collapsible-down">
+        {/* Fixed height: thinking scrolls inside it instead of growing the chat. */}
+        <div
+          ref={reasoningRef}
+          aria-label="Model reasoning"
+          className="scrollbar-thin mt-1.5 max-h-40 overflow-y-auto overscroll-contain border-l-2 border-border pl-3 text-muted-foreground"
+        >
+          <ChatMarkdown className="text-xs">{message.reasoning}</ChatMarkdown>
+        </div>
+      </CollapsibleContent>
     </Collapsible>
+  );
+}
+
+function ToolCalls({tools}: {tools: ToolCall[]}) {
+  return (
+    <div className="border bg-background/60">
+      <div className="flex items-center gap-1.5 border-b px-2.5 py-1.5">
+        <Bot className="size-3.5 text-muted-foreground" />
+        <SectionTitle className="text-[10px]">
+          {`${tools.length} robot action${tools.length === 1 ? '' : 's'}`}
+        </SectionTitle>
+      </div>
+      <ul className="divide-y">
+        {tools.map(call => (
+          <li key={call.id} className="flex items-start gap-2 px-2.5 py-1.5 animate-in fade-in-0 slide-in-from-top-1 duration-200">
+            <span className="mt-0.5">
+              {call.status === 'running' ? (
+                <Loader2 className="size-3.5 animate-spin text-primary" aria-label="running" />
+              ) : call.status === 'complete' ? (
+                <CircleCheck className="size-3.5 text-[var(--status-completed)]" aria-label="done" />
+              ) : (
+                <CircleX className="size-3.5 text-destructive" aria-label="failed" />
+              )}
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="flex items-baseline gap-2">
+                <span className="font-mono text-[11px] text-muted-foreground">{call.name}</span>
+                <span className="truncate font-mono text-xs">{toolTarget(call)}</span>
+              </span>
+              {call.detail && (
+                <span className={cn('block text-xs', call.status === 'error' ? 'text-destructive' : 'text-muted-foreground')}>
+                  {call.detail}
+                </span>
+              )}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
@@ -191,58 +248,99 @@ function AssistantBody({
   const isWaiting =
     message.isStreaming && !message.reasoning && !message.content && !message.tools.length;
   return (
-    <>
-      {message.reasoning && (
-        <ChatMessageBubble variant="ghost">
-          <ReasoningBlock message={message} onToggle={onToggleReasoning} />
-        </ChatMessageBubble>
-      )}
-      {message.tools.length > 0 && (
-        <ChatToolCalls
-          defaultIsExpanded
-          label={`${message.tools.length} robot action${message.tools.length === 1 ? '' : 's'}`}
-          calls={toToolItems(message.tools)}
-        />
-      )}
+    <div className="flex max-w-full flex-col gap-2">
+      {message.reasoning && <ReasoningBlock message={message} onToggle={onToggleReasoning} />}
+      {message.tools.length > 0 && <ToolCalls tools={message.tools} />}
       {message.notices.map(notice => (
-        <ChatMessageBubble key={notice} variant="ghost">
-          <Stack direction="horizontal" gap={1.5} align="start">
-            <Icon icon="warning" color="warning" size="sm" />
-            <Text type="supporting">{notice}</Text>
-          </Stack>
-        </ChatMessageBubble>
+        <p key={notice} className="flex items-start gap-1.5 text-xs text-muted-foreground">
+          <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-[var(--status-pending)]" />
+          {notice}
+        </p>
       ))}
-      {message.content && (
-        <ChatMessageBubble>
-          <Markdown density="compact" isStreaming={message.isStreaming}>
-            {message.content}
-          </Markdown>
-        </ChatMessageBubble>
-      )}
+      {message.content && <ChatMarkdown>{message.content}</ChatMarkdown>}
       {isWaiting && (
-        <ChatMessageBubble variant="ghost">
-          <Text type="supporting">Waiting for the model…</Text>
-        </ChatMessageBubble>
+        <p className="flex items-center gap-1.5 text-xs text-muted-foreground" aria-live="polite">
+          <span className="flex gap-0.5" aria-hidden>
+            <span className="size-1.5 bg-muted-foreground motion-safe:animate-bounce [animation-delay:-0.3s]" />
+            <span className="size-1.5 bg-muted-foreground motion-safe:animate-bounce [animation-delay:-0.15s]" />
+            <span className="size-1.5 bg-muted-foreground motion-safe:animate-bounce" />
+          </span>
+          Waiting for the model…
+        </p>
       )}
       {message.error && (
-        <ChatMessageBubble variant="ghost">
-          <Stack direction="horizontal" gap={1.5} align="start">
-            <Icon icon="error" color="error" size="sm" />
-            <Text type="supporting">{message.error}</Text>
-          </Stack>
-        </ChatMessageBubble>
+        <p className="flex items-start gap-1.5 text-xs text-destructive">
+          <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+          {message.error}
+        </p>
       )}
-    </>
+    </div>
+  );
+}
+
+function Composer({
+  isSending,
+  onSubmit,
+  onStop,
+  disabled,
+}: {
+  isSending: boolean;
+  onSubmit: (text: string) => void;
+  onStop: () => void;
+  disabled?: boolean;
+}) {
+  const [value, setValue] = useState('');
+  const send = () => {
+    if (!value.trim() || isSending) return;
+    onSubmit(value);
+    setValue('');
+  };
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      send();
+    }
+  };
+  return (
+    <form
+      className="flex items-end gap-2 border bg-background p-2 transition-colors focus-within:border-primary"
+      onSubmit={e => {
+        e.preventDefault();
+        send();
+      }}
+    >
+      <textarea
+        aria-label="Message the robots"
+        rows={1}
+        value={value}
+        disabled={disabled}
+        onChange={e => setValue(e.target.value)}
+        onKeyDown={onKeyDown}
+        placeholder={disabled ? 'Chat is off (start Anthill with --llm)' : 'Tell the robots what to do…'}
+        className="max-h-40 min-h-8 flex-1 resize-none bg-transparent px-1 py-1.5 text-sm outline-none [field-sizing:content] placeholder:text-muted-foreground disabled:cursor-not-allowed"
+      />
+      {isSending ? (
+        <Button type="button" size="icon-sm" variant="outline" aria-label="Stop" onClick={onStop}>
+          <Square className="fill-current" />
+        </Button>
+      ) : (
+        <Button type="submit" size="icon-sm" aria-label="Send" disabled={!value.trim() || disabled}>
+          <ArrowUp />
+        </Button>
+      )}
+    </form>
   );
 }
 
 type Props = {llmStatus: LlmStatus | null};
 
 export function ChatPanel({llmStatus}: Props) {
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [isSending, setIsSending] = useState(false);
-  const abortRef = useRef<AbortController | null>(null);
-  const nextId = useRef(1);
+  // Module-level store: history survives moving the chat between the sheet and the Operator view.
+  const {messages, isSending} = useSyncExternalStore(subscribe, getChat);
+  const setMessages = setChatMessages;
+  const setIsSending = setChatSending;
+  const abortRef = chatAbort;
+  const nextId = chatNextId;
   const indicator = llmIndicator(llmStatus);
   const isLlmEnabled = llmStatus?.enabled ?? false;
   const [models, setModels] = useState<string[] | null>(null);
@@ -269,6 +367,13 @@ export function ChatPanel({llmStatus}: Props) {
       isClosed = true;
     };
   }, [isLlmEnabled]);
+
+  // Another picker (the new-session form) switched the model.
+  useEffect(() => {
+    const onChange = (event: Event) => setModel((event as CustomEvent<string>).detail);
+    window.addEventListener(LLM_MODEL_EVENT, onChange);
+    return () => window.removeEventListener(LLM_MODEL_EVENT, onChange);
+  }, []);
 
   const changeModel = async (next: string) => {
     const previous = model;
@@ -346,85 +451,100 @@ export function ChatPanel({llmStatus}: Props) {
     }
   };
 
+  const listRef = useFollowScroll(
+    messages.map(m => (m.sender === 'user' ? m.text : m.content + m.reasoning + m.tools.length)).join('|'),
+  );
+
   return (
-    <Stack direction="vertical" height="100%">
-      <Stack
-        direction="horizontal"
-        gap={2}
-        align="center"
-        justify="between"
-        paddingInline={4}
-        paddingBlock={3}>
-        <Heading level={3}>LLM operator</Heading>
-        <Stack direction="horizontal" gap={1.5} align="center">
-          <StatusDot
-            variant={modelError ? 'error' : indicator.variant}
-            label={`LLM status: ${modelError ? 'Error' : indicator.text}`}
-            tooltip={modelError ?? llmStatus?.error ?? undefined}
-          />
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b px-4">
+        <SectionTitle>LLM operator</SectionTitle>
+        <div className="flex min-w-0 items-center gap-2">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span className="inline-flex">
+                <StatusDot
+                  variant={modelError ? 'error' : indicator.variant}
+                  label={`LLM status: ${modelError ? 'Error' : indicator.text}`}
+                />
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>{modelError ?? llmStatus?.error ?? indicator.text}</TooltipContent>
+          </Tooltip>
           {isLlmEnabled ? (
-            <Selector
-              label="Model"
-              isLabelHidden
-              size="sm"
-              variant="ghost"
-              options={modelOptions}
-              value={currentModel ?? undefined}
-              onChange={next => void changeModel(next)}
-              isLoading={isLoadingModels}
-              isDisabled={isSending}
-              disabledMessage="Wait for the current reply to finish"
-              hasSearch={modelOptions.length > 8}
-              placeholder="Choose a model"
-              emptyText={modelError ?? 'No models found'}
-            />
+            <Select value={currentModel ?? undefined} onValueChange={next => void changeModel(next)} disabled={isSending || isLoadingModels}>
+              <SelectTrigger size="sm" className="h-7 max-w-44 border-transparent px-2 font-mono text-xs shadow-none hover:border-input">
+                {isLoadingModels ? <Loader2 className="animate-spin" /> : <SelectValue placeholder="Choose a model" />}
+              </SelectTrigger>
+              <SelectContent align="end">
+                {modelOptions.length ? (
+                  modelOptions.map(m => (
+                    <SelectItem key={m} value={m} className="font-mono text-xs">
+                      {m}
+                    </SelectItem>
+                  ))
+                ) : (
+                  <p className="px-2 py-1.5 text-xs text-muted-foreground">{modelError ?? 'No models found'}</p>
+                )}
+              </SelectContent>
+            </Select>
           ) : (
-            <Text type="supporting" maxLines={1}>
-              {indicator.text}
-            </Text>
+            <span className="truncate text-xs text-muted-foreground">{indicator.text}</span>
           )}
-        </Stack>
-      </Stack>
-      <ChatLayout
-        density="compact"
-        style={styles.chatLayout}
-        emptyState={
-          <EmptyState
-            isCompact
-            title="Command the swarm"
-            description="Try “send ant_0 to (10, 6)”, “stop all robots”, or “which agents are idle?”"
-          />
-        }
-        composer={
-          <ChatComposer
-            placeholder="Tell the robots what to do…"
-            density="compact"
-            isStopShown={isSending}
-            onStop={() => abortRef.current?.abort()}
-            onSubmit={value => void submit(value)}
-          />
-        }>
-        {messages.length > 0 && (
-          <ChatMessageList density="compact" isStreaming={isSending}>
+        </div>
+      </div>
+
+      <div ref={listRef} className="scrollbar-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4">
+        {messages.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
+            <p className="font-semibold">Command the swarm</p>
+            <p className="max-w-60 text-sm text-muted-foreground">Ask in plain words. Robots act on what you say.</p>
+            <div className="mt-1 flex flex-col gap-1.5">
+              {EXAMPLES.map(example => (
+                <Button
+                  key={example}
+                  size="sm"
+                  variant="outline"
+                  className="font-mono text-xs"
+                  disabled={!isLlmEnabled || isSending}
+                  onClick={() => void submit(example)}
+                >
+                  {example}
+                </Button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <ol className="flex flex-col gap-4" aria-live="polite">
             {messages.map(m =>
               m.sender === 'user' ? (
-                <ChatMessage key={m.id} sender="user">
-                  <ChatMessageBubble>{m.text}</ChatMessageBubble>
-                </ChatMessage>
+                <li key={m.id} className="flex justify-end animate-in fade-in-0 slide-in-from-bottom-1 duration-200">
+                  <p className="max-w-[85%] bg-primary px-3 py-2 text-sm whitespace-pre-wrap text-primary-foreground">
+                    {m.text}
+                  </p>
+                </li>
               ) : (
-                <ChatMessage key={m.id} sender="assistant">
+                <li key={m.id} className="animate-in fade-in-0 duration-200">
                   <AssistantBody
                     message={m}
-                    onToggleReasoning={isOpen =>
-                      updateAssistant(m.id, a => ({...a, isReasoningOpen: isOpen}))
-                    }
+                    onToggleReasoning={isOpen => updateAssistant(m.id, a => ({...a, isReasoningOpen: isOpen}))}
                   />
-                </ChatMessage>
+                </li>
               ),
             )}
-          </ChatMessageList>
+          </ol>
         )}
-      </ChatLayout>
-    </Stack>
+      </div>
+
+      <div className="shrink-0 border-t p-3">
+        <Composer
+          isSending={isSending}
+          disabled={!isLlmEnabled}
+          onStop={() => abortRef.current?.abort()}
+          onSubmit={text => void submit(text)}
+        />
+        <p className="mt-1.5 text-[10px] text-muted-foreground">Enter to send · Shift+Enter for a new line</p>
+      </div>
+    </div>
   );
 }

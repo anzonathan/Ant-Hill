@@ -90,7 +90,16 @@ class Sim2DBackend:
         self._joint_velocities.clear()
         self._carrying.clear()
         self._last_collisions.clear()
+        self.update_obstacles()
 
+    def update_obstacles(self, world: GridWorld | None = None) -> None:
+        """Repack obstacle arrays after the world's obstacles changed (robots are kept).
+
+        `reset` calls this; call it yourself when obstacles move, appear or vanish
+        mid-episode (see `anthill.rl.dynamics`). Pass `world` to swap in a new one.
+        """
+        if world is not None:
+            self.world = world
         if self.world.circles:
             self._circle_xyr = np.array(
                 [[c.x, c.y, c.radius] for c in self.world.circles],

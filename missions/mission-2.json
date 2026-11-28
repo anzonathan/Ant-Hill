@@ -1,0 +1,36 @@
+{
+  "format": "anthill-mission",
+  "version": 1,
+  "name": "Mission 2",
+  "saved_at": "2026-11-28T00:08:06+00:00",
+  "run_id": "3be3cf3a99d0",
+  "config": {
+    "world": {
+      "width": 12.0,
+      "height": 8.0,
+      "resolution": 0.25,
+      "circles": [],
+      "rects": []
+    },
+    "agents": 4,
+    "embodiment": "lekiwi",
+    "seed": 42,
+    "goal_tol": 0.15,
+    "collision_mode": "slide",
+    "backend": "mujoco"
+  },
+  "commands": [
+    {
+      "step": 0,
+      "name": "move_robot",
+      "args": {
+        "robot": "ant_0",
+        "x": 6,
+        "y": 4
+      },
+      "source": "chat"
+    }
+  ],
+  "checkpoints": [],
+  "end_step": 1
+}

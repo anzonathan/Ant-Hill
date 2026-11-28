@@ -37,6 +37,8 @@ class RunConfig:
     web_host: str = "127.0.0.1"
     web_port: int = 8000
     open_browser: bool = True
+    # MuJoCo sessions in the web app also open a native 3D window (needs mjpython on macOS).
+    mujoco_window: bool = True
     # With the web app on, keep serving after the run until Ctrl+C.
     web_hold: bool = True
     realtime: bool = False
@@ -63,8 +65,8 @@ def run_swarm(cfg: RunConfig, world: GridWorld | None = None) -> dict:
     With `cfg.draw`, the web viewer opens in map-editor mode first (implies `cfg.web`);
     the run starts once the user presses "Start run" in the browser.
     """
-    if cfg.backend != "sim2d":
-        raise ValueError("`run_swarm` currently supports only the 'sim2d' backend.")
+    if cfg.backend not in ("sim2d", "mujoco"):
+        raise ValueError("`run_swarm` supports the 'sim2d' and 'mujoco' backends.")
 
     world = world if world is not None else make_empty_world(cfg.width, cfg.height, cfg.resolution)
     if cfg.random_obstacles > 0:
@@ -103,12 +105,15 @@ def run_swarm(cfg: RunConfig, world: GridWorld | None = None) -> dict:
         seed=cfg.seed,
         goal_tol=cfg.goal_tol,
         collision_mode=cfg.collision_mode,
+        backend=cfg.backend,
     )
     if viewer is None:
         return _run_headless(cfg, config, run_id, call_log)
 
     hub = viewer.hub
-    runner = MissionRunner(hub, cfg.mission_dir, run_id=run_id)
+    runner = MissionRunner(
+        hub, cfg.mission_dir, run_id=run_id, show_mujoco_window=cfg.mujoco_window
+    )
     try:
         if cfg.mission:
             runner.load_file(cfg.mission)

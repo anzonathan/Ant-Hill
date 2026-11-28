@@ -22,7 +22,12 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     run_parser = subparsers.add_parser("run", help="Run a navigation swarm scenario.")
-    run_parser.add_argument("--backend", choices=["sim2d"], default="sim2d")
+    run_parser.add_argument(
+        "--backend",
+        choices=["sim2d", "mujoco"],
+        default="sim2d",
+        help="sim2d (fast, kinematic) or mujoco (3D physics; web app opens a 3D window).",
+    )
     run_parser.add_argument("--agents", type=int, default=4, help="Number of agents.")
     run_parser.add_argument(
         "--grid",
@@ -35,8 +40,11 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--resolution", type=float, default=0.25)
     run_parser.add_argument(
         "--embodiment",
-        choices=["point", "kiwi", "diff", "mecanum"],
         default="point",
+        help=(
+            "Robot model: point, kiwi, diff, mecanum, lekiwi, masterpi, or a URDF found "
+            "under assets/ as urdf:<path> (the web app lists them all)."
+        ),
     )
     run_parser.add_argument(
         "--random-obstacles",
@@ -71,6 +79,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-browser",
         action="store_true",
         help="Do not open the browser automatically with --web.",
+    )
+    run_parser.add_argument(
+        "--no-mujoco-window",
+        action="store_true",
+        help="With --backend mujoco and --web, do not open the native 3D window.",
     )
     run_parser.add_argument(
         "--realtime",
@@ -152,6 +165,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         web_host=args.host,
         web_port=args.port,
         open_browser=not args.no_browser,
+        mujoco_window=not args.no_mujoco_window,
         realtime=args.realtime or args.web or args.draw or args.mission is not None,
         llm=args.llm,
         draw=args.draw,

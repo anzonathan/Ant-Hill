@@ -29,6 +29,7 @@ import asyncio
 import json
 import queue
 import threading
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,6 +41,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from anthill.control.teleop import keys_to_drive
 from anthill.mission import DEFAULT_MISSION_DIR, list_missions, resolve_mission_file
 from anthill.task_history import TaskHistory
 from anthill.worlds.builder import world_from_dict, world_to_dict
@@ -158,6 +160,10 @@ class SimHub:
         # Mission controls (pause, go to step, save, ...) handled by a MissionRunner.
         self._controls: queue.Queue[SimCommand] = queue.Queue()
         self.controls_enabled = False
+        # Keyboard teleop: robot -> (last drive args sent to the sim, wall time of the
+        # last heartbeat). Only changes become sim commands, so missions stay small.
+        self._teleop: dict[str, tuple[dict[str, float], float]] = {}
+        self._teleop_lock = threading.Lock()
         self.mission_dir = Path(DEFAULT_MISSION_DIR)
         # Set by the run loop; serves per-task replay data.
         self.task_history: TaskHistory | None = None
@@ -225,6 +231,44 @@ class SimHub:
             return {"ok": False, "detail": "The simulation did not respond in time."}
         assert command.result is not None
         return command.result
+
+    def enqueue(self, name: str, args: dict[str, Any]) -> None:
+        """Queue a command without waiting for its result (used by the sim loop itself)."""
+        self._commands.put(SimCommand(name=name, args=args))
+
+    # -- keyboard teleop -----------------------------------------------------
+    TELEOP_TIMEOUT = 0.5  # seconds without a heartbeat before a driven robot is stopped
+
+    def teleop(self, robot: str, keys: list[str]) -> dict[str, Any]:
+        """Drive `robot` from the keys the browser reports as held.
+
+        Called on every key change and as a heartbeat (~every 150 ms) while keys are
+        held. Repeats only refresh the heartbeat; a change is sent to the sim.
+        """
+        args = keys_to_drive(keys).as_args()
+        now = time.monotonic()
+        with self._teleop_lock:
+            previous = self._teleop.get(robot)
+            if previous is not None and previous[0] == args:
+                self._teleop[robot] = (args, now)
+                return {"ok": True, "detail": "unchanged", **args}
+        result = self.execute("drive_robot", {"robot": robot, **args})
+        if result.get("ok"):
+            with self._teleop_lock:
+                self._teleop[robot] = (args, now)
+        return {**result, **args}
+
+    def stale_teleop(self) -> list[str]:
+        """Robots still driving whose browser stopped sending heartbeats."""
+        now = time.monotonic()
+        stale: list[str] = []
+        with self._teleop_lock:
+            for robot, (args, seen) in list(self._teleop.items()):
+                moving = any(v != 0.0 for v in args.values())
+                if moving and now - seen > self.TELEOP_TIMEOUT:
+                    stale.append(robot)
+                    del self._teleop[robot]
+        return stale
 
     def drain_commands(self) -> list[SimCommand]:
         """Take every queued command (called from the simulation loop)."""
@@ -302,6 +346,17 @@ class ModelRequest(BaseModel):
     model: str = ""
 
 
+class RobotUploadRequest(BaseModel):
+    name: str = ""
+    # [{"name": "robot.urdf", "data": "<base64>"}, ...]; see anthill.robots.save_upload.
+    files: list[dict[str, str]] = []
+
+
+class TeleopRequest(BaseModel):
+    robot: str = ""
+    keys: list[str] = []
+
+
 class WorldRequest(BaseModel):
     world: dict[str, Any] | None = None
 
@@ -345,6 +400,35 @@ def create_app(hub: SimHub, web_dist: Path | None = None) -> FastAPI:
         except ValueError as exc:
             return JSONResponse({"response": str(exc)}, status_code=409)
         return JSONResponse({"response": f"using {model}", "model": model})
+
+    @app.get("/api/robot-models")
+    def robot_models() -> JSONResponse:
+        from anthill.robots import list_models
+
+        return JSONResponse(
+            {"models": [m.to_dict() for m in list_models()]},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/robot-models")
+    async def upload_robot_model(req: RobotUploadRequest) -> JSONResponse:
+        from anthill.robots import save_upload
+
+        try:
+            model = await run_in_threadpool(save_upload, req.name, req.files)
+        except ValueError as exc:
+            return JSONResponse({"response": str(exc)}, status_code=400)
+        return JSONResponse({"response": f"added {model.label}", "model": model.to_dict()})
+
+    @app.post("/api/teleop")
+    def teleop(req: TeleopRequest) -> JSONResponse:
+        robot = req.robot.strip()
+        if not robot:
+            return JSONResponse({"response": "robot must not be empty"}, status_code=400)
+        result = hub.teleop(robot, req.keys)
+        ok = bool(result.pop("ok", False))
+        detail = result.pop("detail", "")
+        return JSONResponse({"response": detail, **result}, status_code=200 if ok else 400)
 
     @app.get("/api/tasks")
     def tasks() -> JSONResponse:

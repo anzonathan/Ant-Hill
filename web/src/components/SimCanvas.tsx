@@ -1,4 +1,6 @@
 // Draws the world, robots, goals and planned paths; doubles as the map-editor surface.
+// In live view, robots glide between server updates (interpolated over the measured update
+// interval) instead of jumping; replay, scrubbing and editing draw states exactly.
 
 import {
   useCallback,
@@ -15,6 +17,42 @@ import {robotHue, usePalette, type Palette} from '../palette';
 import type {Point, SimState} from '../types';
 
 const PAD = 24;
+/** Interpolate only small forward steps; bigger jumps (seek, new session) snap. */
+const MAX_BLEND_STEPS = 50;
+
+function lerpAngle(a: number, b: number, t: number): number {
+  let d = b - a;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return a + d * t;
+}
+
+/** `to` with robot poses moved `t` of the way from `from`. */
+function blend(from: SimState, to: SimState, t: number): SimState {
+  if (t >= 1 || from === to) return to;
+  const prev = new Map(from.robots.map(r => [r.name, r]));
+  return {
+    ...to,
+    robots: to.robots.map(r => {
+      const p = prev.get(r.name);
+      if (!p) return r;
+      return {
+        ...r,
+        x: p.x + (r.x - p.x) * t,
+        y: p.y + (r.y - p.y) * t,
+        theta: lerpAngle(p.theta, r.theta, t),
+      };
+    }),
+  };
+}
+
+function canBlend(from: SimState | null, to: SimState): from is SimState {
+  if (!from) return false;
+  const delta = to.step - from.step;
+  if (delta <= 0 || delta > MAX_BLEND_STEPS) return false;
+  if (from.robots.length !== to.robots.length) return false;
+  return from.robots.every((r, i) => r.name === to.robots[i]?.name);
+}
 
 type View = {ox: number; oy: number; scale: number; width: number; height: number};
 
@@ -187,9 +225,11 @@ type Props = {
   state: SimState;
   editor: Editor | null;
   label: string;
+  /** Following the live feed: smooth robot motion between updates. */
+  isLive?: boolean;
 };
 
-export function SimCanvas({state, editor, label}: Props) {
+export function SimCanvas({state, editor, label, isLive = false}: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [canvasEl, setCanvasEl] = useState<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState({w: 0, h: 0});
@@ -213,6 +253,42 @@ export function SimCanvas({state, editor, label}: Props) {
     return () => observer.disconnect();
   }, []);
 
+  // Motion state lives in refs so animation frames do not re-render React.
+  const motion = useRef<{
+    from: SimState | null;
+    to: SimState | null;
+    start: number;
+    duration: number;
+    lastArrival: number;
+  }>({from: null, to: null, start: 0, duration: 0, lastArrival: 0});
+  const frameRef = useRef<number | null>(null);
+  const reduceMotion = useRef(false);
+  useEffect(() => {
+    const m = window.matchMedia('(prefers-reduced-motion: reduce)');
+    reduceMotion.current = m.matches;
+    const on = () => (reduceMotion.current = m.matches);
+    m.addEventListener('change', on);
+    return () => m.removeEventListener('change', on);
+  }, []);
+
+  // A new state arrives: start a glide from wherever the robots are drawn now.
+  useEffect(() => {
+    const now = performance.now();
+    const mo = motion.current;
+    const shownNow = mo.to && mo.from ? blend(mo.from, mo.to, Math.min(1, (now - mo.start) / (mo.duration || 1))) : mo.to;
+    const interval = mo.lastArrival ? now - mo.lastArrival : 0;
+    mo.lastArrival = now;
+    if (isLive && !editor && !reduceMotion.current && canBlend(shownNow, state)) {
+      mo.from = shownNow;
+      mo.duration = Math.min(250, Math.max(30, interval));
+    } else {
+      mo.from = state;
+      mo.duration = 0;
+    }
+    mo.to = state;
+    mo.start = now;
+  }, [state, isLive, editor]);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !palette || size.w === 0 || size.h === 0) return;
@@ -221,13 +297,26 @@ export function SimCanvas({state, editor, label}: Props) {
     canvas.height = Math.floor(size.h * dpr);
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    viewRef.current = draw(ctx, size, state, palette, {
+    const preview = {
       drag: editor ? drag : null,
       hover: editor ? hover : null,
       tool: editor?.tool ?? '',
       radius: editor?.radius ?? 0,
-    });
+    };
+    const paint = () => {
+      const mo = motion.current;
+      const target = mo.to ?? state;
+      const t = mo.duration ? Math.min(1, (performance.now() - mo.start) / mo.duration) : 1;
+      const shownState = mo.from ? blend(mo.from, target, t) : target;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      viewRef.current = draw(ctx, size, shownState, palette, preview);
+      frameRef.current = t < 1 ? requestAnimationFrame(paint) : null;
+    };
+    paint();
+    return () => {
+      if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
+      frameRef.current = null;
+    };
   }, [state, palette, size, drag, hover, editor]);
 
   const toWorld = (ev: PointerEvent<HTMLCanvasElement>): Point | null => {

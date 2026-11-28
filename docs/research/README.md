@@ -7,6 +7,7 @@ Each entry is written so it can be cited in the final-year report.
 |---|---|---|
 | 2026-11-28 | [LLM operator latency on CPU-only hardware](2026-11-28-llm-operator-latency.md) | Chat operator speed, small local models, tool-calling reliability, model selector |
 | 2026-11-28 | [VLA plan for LeKiwi and MasterPi](2026-11-28-vla-plan.md) | How a vision-language-action policy would fit the stack, incl. navigation-only VLA |
+| 2026-11-28 | [Keyboard control and MuJoCo sessions](2026-11-28-control-layer-and-mujoco-sessions.md) | Teleop in 2D and MuJoCo, MuJoCo from the web app, URDF registry and upload |
 
 ## Conventions
 

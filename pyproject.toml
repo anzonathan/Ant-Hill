@@ -49,6 +49,9 @@ dev = [
     "ruff>=0.4.0",
     "mypy>=1.8.0",
 ]
+rl = [
+    "gymnasium>=1.0",
+]
 
 [dependency-groups]
 dev = [

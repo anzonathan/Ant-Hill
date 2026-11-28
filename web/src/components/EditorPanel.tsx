@@ -1,20 +1,16 @@
-import {useState} from 'react';
+// Map editor controls: tools, obstacle size, snapping, file save / load, then start.
 
-import {Button} from '@astryxdesign/core/Button';
-import {FileInput} from '@astryxdesign/core/FileInput';
-import {Icon} from '@astryxdesign/core/Icon';
-import {Stack, StackItem} from '@astryxdesign/core/Layout';
-import {MetadataList, MetadataListItem} from '@astryxdesign/core/MetadataList';
-import {NumberInput} from '@astryxdesign/core/NumberInput';
-import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
-import {Switch} from '@astryxdesign/core/Switch';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {
-  ArrowDownTrayIcon,
-  ArrowUturnLeftIcon,
-  SparklesIcon,
-  TrashIcon,
-} from '@heroicons/react/24/outline';
+import {useId, useState} from 'react';
+import {CircleAlert, CircleCheck, Circle, Download, Eraser, Loader2, Play, RectangleHorizontal, Sparkles, Trash2, Undo2} from 'lucide-react';
+
+import {FileButton, NumberField} from '@/components/kit/fields';
+import {Section} from '@/components/kit/section';
+import {StatGrid} from '@/components/kit/stat-grid';
+import {Button} from '@/components/ui/button';
+import {Kbd} from '@/components/ui/kbd';
+import {Label} from '@/components/ui/label';
+import {Switch} from '@/components/ui/switch';
+import {ToggleGroup, ToggleGroupItem} from '@/components/ui/toggle-group';
 
 import {sessionAction} from '../api';
 import type {Editor, EditTool} from '../editor';
@@ -26,8 +22,16 @@ type Props = {
   isCancellable?: boolean;
 };
 
+const TOOL_HINT: Record<EditTool, string> = {
+  wall: 'Drag on the map to draw a wall.',
+  circle: 'Click to place a round obstacle.',
+  erase: 'Click an obstacle to remove it.',
+};
+
 export function EditorPanel({editor, isCancellable = false}: Props) {
   const [hint, setHint] = useState<{text: string; isError: boolean} | null>(null);
+  const [busy, setBusy] = useState<'start' | 'cancel' | null>(null);
+  const snapId = useId();
   const world = editor.world;
   if (!world) return null;
 
@@ -41,8 +45,8 @@ export function EditorPanel({editor, isCancellable = false}: Props) {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const load = async (files: File | File[] | null) => {
-    const file = Array.isArray(files) ? files[0] : files;
+  const load = async (files: File[]) => {
+    const file = files[0];
     if (!file) return;
     try {
       editor.load(parseMapFile(await file.text()));
@@ -53,137 +57,122 @@ export function EditorPanel({editor, isCancellable = false}: Props) {
   };
 
   const start = async () => {
+    setBusy('start');
     try {
       await editor.start();
     } catch (err) {
       setHint({text: `Start failed: ${(err as Error).message}`, isError: true});
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const cancel = async () => {
+    setBusy('cancel');
+    try {
+      await sessionAction('cancel_edit');
+    } catch (err) {
+      setHint({text: `Cancel failed: ${(err as Error).message}`, isError: true});
+    } finally {
+      setBusy(null);
     }
   };
 
   return (
-    <Stack direction="vertical" height="100%">
-      <StackItem size="fill" isScrollable>
-        <Stack direction="vertical" gap={5} padding={4}>
-          <Stack direction="vertical" gap={3}>
-            <Heading level={3}>Map editor</Heading>
-            <SegmentedControl
-              label="Drawing tool"
-              value={editor.tool}
-              onChange={v => editor.setTool(v as EditTool)}
-              size="sm"
-              layout="fill">
-              <SegmentedControlItem label="Wall" value="wall" />
-              <SegmentedControlItem label="Obstacle" value="circle" />
-              <SegmentedControlItem label="Erase" value="erase" />
-            </SegmentedControl>
-            <Text type="supporting">
-              {editor.tool === 'wall'
-                ? 'Drag on the map to draw a wall.'
-                : editor.tool === 'circle'
-                  ? 'Click to place a round obstacle.'
-                  : 'Click an obstacle to remove it.'}{' '}
-              Shortcuts: W, O, E, Ctrl/Cmd+Z.
-            </Text>
-            <NumberInput
-              label="Obstacle radius (m)"
-              value={editor.radius}
-              min={0.05}
-              max={Math.min(world.width, world.height) / 2}
-              step={0.05}
-              size="sm"
-              onChange={v => editor.setRadius(v)}
-            />
-            <Switch
-              label="Snap to grid"
-              value={editor.isSnapping}
-              onChange={v => editor.setIsSnapping(v)}
-              size="sm"
-              labelSpacing="spread"
-              width="100%"
-            />
-          </Stack>
-
-          <Stack direction="vertical" gap={2}>
-            <Stack direction="horizontal" gap={1} wrap="wrap">
-              <Button
-                label="Random +5"
-                size="sm"
-                icon={<Icon icon={SparklesIcon} />}
-                onClick={editor.addRandom}
-              />
-              <Button
-                label="Undo"
-                size="sm"
-                icon={<Icon icon={ArrowUturnLeftIcon} />}
-                isDisabled={!editor.canUndo}
-                onClick={editor.undo}
-              />
-              <Button
-                label="Clear"
-                size="sm"
-                variant="destructive"
-                icon={<Icon icon={TrashIcon} />}
-                onClick={editor.clear}
-              />
-            </Stack>
-            <Stack direction="horizontal" gap={1} wrap="wrap">
-              <Button
-                label="Save map"
-                size="sm"
-                icon={<Icon icon={ArrowDownTrayIcon} />}
-                tooltip="Download as JSON (use with --obstacle-file)"
-                onClick={save}
-              />
-            </Stack>
-            <FileInput
-              label="Load map"
-              isLabelHidden
-              placeholder="Load map (JSON)…"
-              accept="application/json,.json"
-              value={null}
-              onChange={() => {}}
-              changeAction={load}
-            />
-          </Stack>
-
-          <MetadataList>
-            <MetadataListItem label="Size">
-              <Text hasTabularNumbers>{`${world.width} × ${world.height} m`}</Text>
-            </MetadataListItem>
-            <MetadataListItem label="Obstacles">
-              <Text hasTabularNumbers>{world.circles.length + world.rects.length}</Text>
-            </MetadataListItem>
-          </MetadataList>
-        </Stack>
-      </StackItem>
-
-      <Stack direction="vertical" gap={2} padding={4}>
-        {hint && (
-          <Stack direction="horizontal" gap={1} align="center">
-            <Icon
-              icon={hint.isError ? 'error' : 'success'}
-              color={hint.isError ? 'error' : 'success'}
-              size="sm"
-            />
-            <Text type="supporting">{hint.text}</Text>
-          </Stack>
-        )}
-        <Button label="Start run" variant="primary" width="100%" clickAction={start} />
-        {isCancellable && (
-          <Button
-            label="Cancel new session"
-            variant="ghost"
-            width="100%"
-            clickAction={async () => {
-              try {
-                await sessionAction('cancel_edit');
-              } catch (err) {
-                setHint({text: `Cancel failed: ${(err as Error).message}`, isError: true});
-              }
-            }}
+    <div className="flex h-full min-h-0 flex-col animate-in fade-in-0 duration-200">
+      <div className="shrink-0 border-b px-4 py-3">
+        <p className="font-mono text-[11px] tracking-wider text-primary uppercase">Map editor</p>
+        <p className="mt-0.5 text-sm text-muted-foreground">Draw obstacles, then start the run.</p>
+      </div>
+      <div className="scrollbar-thin flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto p-4">
+        <Section title="Tool">
+          <ToggleGroup
+            type="single"
+            variant="outline"
+            aria-label="Drawing tool"
+            className="w-full"
+            value={editor.tool}
+            onValueChange={v => v && editor.setTool(v as EditTool)}
+          >
+            <ToggleGroupItem value="wall" className="flex-1 gap-1.5">
+              <RectangleHorizontal /> Wall <Kbd className="ml-1 hidden lg:inline-flex">W</Kbd>
+            </ToggleGroupItem>
+            <ToggleGroupItem value="circle" className="flex-1 gap-1.5">
+              <Circle /> Obstacle <Kbd className="ml-1 hidden lg:inline-flex">O</Kbd>
+            </ToggleGroupItem>
+            <ToggleGroupItem value="erase" className="flex-1 gap-1.5">
+              <Eraser /> Erase <Kbd className="ml-1 hidden lg:inline-flex">E</Kbd>
+            </ToggleGroupItem>
+          </ToggleGroup>
+          <p className="text-xs text-muted-foreground">{TOOL_HINT[editor.tool]}</p>
+          <NumberField
+            label="Obstacle radius (m)"
+            value={editor.radius}
+            min={0.05}
+            max={Math.min(world.width, world.height) / 2}
+            step={0.05}
+            onChange={v => editor.setRadius(v)}
           />
+          <div className="flex items-center justify-between gap-2">
+            <Label htmlFor={snapId} className="text-sm font-normal">
+              Snap to grid
+            </Label>
+            <Switch id={snapId} checked={editor.isSnapping} onCheckedChange={v => editor.setIsSnapping(v)} />
+          </div>
+        </Section>
+
+        <Section title="Edit">
+          <div className="grid grid-cols-3 gap-1.5">
+            <Button size="sm" variant="outline" onClick={editor.addRandom}>
+              <Sparkles /> +5
+            </Button>
+            <Button size="sm" variant="outline" disabled={!editor.canUndo} onClick={editor.undo}>
+              <Undo2 /> Undo
+            </Button>
+            <Button size="sm" variant="outline" className="text-destructive hover:text-destructive" onClick={editor.clear}>
+              <Trash2 /> Clear
+            </Button>
+          </div>
+        </Section>
+
+        <Section title="File">
+          <div className="grid grid-cols-2 gap-1.5">
+            <Button size="sm" variant="outline" onClick={save} title="Download as JSON (use with --obstacle-file)">
+              <Download /> Save map
+            </Button>
+            <FileButton label="Load map…" accept="application/json,.json" onFiles={f => void load(f)} />
+          </div>
+        </Section>
+
+        <StatGrid
+          items={[
+            ['Size', `${world.width} × ${world.height} m`],
+            ['Obstacles', world.circles.length + world.rects.length],
+          ]}
+        />
+      </div>
+
+      <div className="flex shrink-0 flex-col gap-2 border-t bg-card p-4">
+        {hint && (
+          <p
+            role="status"
+            className={`flex items-center gap-1.5 text-xs animate-in fade-in-0 ${hint.isError ? 'text-destructive' : 'text-muted-foreground'}`}
+          >
+            {hint.isError ? <CircleAlert className="size-3.5" /> : <CircleCheck className="size-3.5" />}
+            {hint.text}
+          </p>
         )}
-      </Stack>
-    </Stack>
+        <Button className="w-full" onClick={() => void start()} disabled={busy !== null}>
+          {busy === 'start' ? <Loader2 className="animate-spin" /> : <Play />}
+          Start run
+        </Button>
+        {isCancellable && (
+          <Button variant="ghost" className="w-full" onClick={() => void cancel()} disabled={busy !== null}>
+            {busy === 'cancel' && <Loader2 className="animate-spin" />}
+            Cancel new session
+          </Button>
+        )}
+      </div>
+    </div>
   );
 }

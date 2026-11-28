@@ -95,10 +95,11 @@ close() -> None
 - `sim2d` is always available and is the CI reference backend.
 - `mujoco` requires `uv sync --extra mujoco`; import never fails when MuJoCo is absent.
   It is used from scripts only (`examples/mujoco_lekiwi_demo.py`, run with `mjpython` on
-  macOS); `anthill run --backend` accepts only `sim2d`. Known issue: `get_observation`
-  calls `mujoco.mj_ray` without the `geomid` output array that mujoco 3.1.x requires, so
-  range scans raise `TypeError` (this is why `test_milestone6_mujoco` fails). Stepping and
-  `get_state` work.
+  macOS); `anthill run --backend` accepts only `sim2d`. `get_observation` casts rays with
+  `mujoco.mj_ray` using a unit direction (so distances are in metres) and the required
+  `geomid` output array. Rays start inside the robot, so it excludes the robot's root body
+  and steps past hits on its child bodies (wheels, arm links). Ranges match `sim2d` for
+  the same world.
 - `isaac` uses the `IsaacSimAdapter` bridge and does not require Isaac Sim at import time.
 - `real` is the hardware integration point.
 
@@ -169,6 +170,30 @@ frontend (`web/` -> `anthill/web_dist/`) on `http://127.0.0.1:8000/`.
     (`_reachable_target`); farther ones are rejected with the nearest free point; targets
     another robot already holds are moved to the nearest free cell at least
     `2 × footprint + 0.1 m` away (`_spread_target`). The result text explains any change.
+- Keyboard teleop (`anthill.control.teleop`). `keys_to_drive` maps held keys to a `Drive`
+  (fractions of top speed, so recordings do not depend on the embodiment); `PressTeleop`
+  does the same for press-only MuJoCo key events. `LiveSim._drive` handles the
+  `drive_robot` command: a non-zero drive cancels the robot's task and overrides its
+  skill in `tick`; zero hands it back; `move_robot`/`stop_robot` clear it. `SimHub.teleop`
+  (`POST /api/teleop`) forwards only changes as commands and treats repeats as
+  heartbeats; `MissionRunner.run_frame` queues a stop for robots whose heartbeat is older
+  than `SimHub.TELEOP_TIMEOUT` (0.5 s). Because drives go through the command queue, they
+  are recorded and replayed like chat commands.
+- Backends per session. `SessionConfig.backend` is `sim2d` or `mujoco`; `build_session`
+  builds the robots from `anthill.robots.make_embodiment(config.embodiment)` (built-in
+  shapes, profiles, or `urdf:<path>` models with a generic profile). The MuJoCo backend
+  runs headless, so keyframes (`copy.deepcopy(LiveSim)`, which copies `MjModel`/`MjData`
+  exactly) never hold a window. `MuJoCoBackend.spawn` defers the scene build to first use
+  and `mjcf._compile_urdf_to_mjcf` caches compiles by file and mtime.
+- `anthill.backends.mujoco_window.MuJoCoWindow`, owned by `MissionRunner` (not the sim),
+  keeps its own model copy and mirrors the session's `qpos`/`qvel` at about 30 Hz, so
+  seeking through a mission does not reopen it; a new session does. Its key callback
+  feeds a `PressTeleop` that queues `drive_robot` commands. Without `mjpython` on macOS,
+  `launch_passive` fails and the runner shows `MJPYTHON_HINT` as the session notice.
+- `anthill.robots` lists models (`GET /api/robot-models`) and stores uploads
+  (`POST /api/robot-models`, JSON with base64 files, so no multipart dependency).
+  `check_loads` compiles a model strictly, because the scene builder otherwise falls
+  back to a placeholder sphere with only a printed warning.
 - `GET /api/llm-models` lists the provider's models (`OperatorAgent.list_models`, i.e.
   `GET /v1/models`) and `POST /api/llm-model` switches `OperatorAgent.model` on the running
   server (`SimHub.set_model`). The web chat header renders this as a model selector.
@@ -196,8 +221,9 @@ frontend (`web/` -> `anthill/web_dist/`) on `http://127.0.0.1:8000/`.
   `--no-browser` skips auto-open.
 - `--realtime` (implied by `--web`) throttles the fast loop to wall-clock 50 Hz.
 
-The frontend uses the Astryx design system (`@astryxdesign/core`, `theme-neutral`), and
-the canvas resolves its colors from Astryx tokens, so it follows light and dark mode.
+The frontend uses shadcn/ui on Tailwind CSS v4 with the Anthill brand theme
+(`web/src/styles/anthill-theme.css`). The canvas resolves its colors from the theme's CSS
+variables (`web/src/palette.ts`), so it follows light and dark mode.
 The web app is independent of the simulation backend.
 
 ## Evaluation

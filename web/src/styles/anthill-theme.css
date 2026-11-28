@@ -1,0 +1,137 @@
+/*
+ * Anthill × shadcn/ui theme — v1.0
+ * Drop this file into any shadcn (Tailwind v4) project and import it after "tailwindcss".
+ * Light = Field Cream canvas. Dark = Colony Ink canvas. Sidebar is always Colony Ink.
+ */
+
+:root {
+  /* Raw brand palette */
+  --brand-orange: #ff5a1f; /* Signal Orange — primary action */
+  --brand-amber: #ffb000; /* Worker Amber — highlights */
+  --brand-ink: #181a17; /* Colony Ink — core surfaces */
+  --brand-cream: #f4f0e6; /* Field Cream — canvas */
+  --brand-lime: #c7f36a; /* Sensor Lime — live / verified only */
+  --brand-gray: #a6aaa0; /* Alloy Gray — secondary data */
+
+  /* Legacy aliases used by the brand guide */
+  --ink: var(--brand-ink);
+  --cream: var(--brand-cream);
+  --orange: var(--brand-orange);
+  --amber: var(--brand-amber);
+  --lime: var(--brand-lime);
+  --gray: var(--brand-gray);
+  --line: rgba(24, 26, 23, 0.2);
+
+  /* Shape: Anthill is hard-edged. Offset shadows replace blur. */
+  --radius: 0rem;
+  --shadow-brand: 6px 6px 0 var(--brand-orange);
+  --shadow-brand-ink: 6px 6px 0 var(--brand-ink);
+
+  /* shadcn semantic tokens */
+  --background: #f4f0e6;
+  --foreground: #181a17;
+  --card: #fbf9f3;
+  --card-foreground: #181a17;
+  --popover: #fbf9f3;
+  --popover-foreground: #181a17;
+  --primary: #ff5a1f;
+  --primary-foreground: #181a17;
+  --secondary: #e8e2d3;
+  --secondary-foreground: #181a17;
+  --muted: #ebe6d9;
+  --muted-foreground: #5c6057;
+  --accent: #e8e2d3;
+  --accent-foreground: #181a17;
+  --destructive: #d92d20;
+  --success: #c7f36a;
+  --success-foreground: #29410a;
+  --warning: #ffb000;
+  --warning-foreground: #181a17;
+  --border: #d6d0c2;
+  --input: #cbc4b4;
+  --ring: #ff5a1f;
+
+  --chart-1: #ff5a1f;
+  --chart-2: #ffb000;
+  --chart-3: #3b3e38;
+  --chart-4: #8fbf2f;
+  --chart-5: #a6aaa0;
+
+  --sidebar: #181a17;
+  --sidebar-foreground: #f4f0e6;
+  --sidebar-primary: #ff5a1f;
+  --sidebar-primary-foreground: #181a17;
+  --sidebar-accent: #262923;
+  --sidebar-accent-foreground: #f4f0e6;
+  --sidebar-border: #30332c;
+  --sidebar-ring: #ff5a1f;
+
+  /* Simulator canvas: per-robot hues (readable on cream) and goal states. */
+  --robot-blue: #2563eb;
+  --robot-orange: #e8501a;
+  --robot-green: #4d7c0f;
+  --robot-purple: #7c3aed;
+  --robot-red: #dc2626;
+  --robot-teal: #0f766e;
+  --robot-pink: #db2777;
+  --robot-cyan: #0891b2;
+  --robot-yellow: #ca8a04;
+  --status-completed: #5e8c0f;
+  --status-pending: #c98a00;
+  --status-failed: #d92d20;
+}
+
+.dark {
+  --line: rgba(244, 240, 230, 0.16);
+
+  --background: #181a17;
+  --foreground: #f4f0e6;
+  --card: #1f211e;
+  --card-foreground: #f4f0e6;
+  --popover: #1f211e;
+  --popover-foreground: #f4f0e6;
+  --primary: #ff5a1f;
+  --primary-foreground: #181a17;
+  --secondary: #2a2d27;
+  --secondary-foreground: #f4f0e6;
+  --muted: #2a2d27;
+  --muted-foreground: #a6aaa0;
+  --accent: #2e312b;
+  --accent-foreground: #f4f0e6;
+  --destructive: #ff6b5b;
+  --success: #c7f36a;
+  --success-foreground: #29410a;
+  --warning: #ffb000;
+  --warning-foreground: #181a17;
+  --border: #33362f;
+  --input: #3d4038;
+  --ring: #ff5a1f;
+
+  --chart-1: #ff5a1f;
+  --chart-2: #ffb000;
+  --chart-3: #f4f0e6;
+  --chart-4: #c7f36a;
+  --chart-5: #a6aaa0;
+
+  --sidebar: #121411;
+  --sidebar-foreground: #f4f0e6;
+  --sidebar-primary: #ff5a1f;
+  --sidebar-primary-foreground: #181a17;
+  --sidebar-accent: #23261f;
+  --sidebar-accent-foreground: #f4f0e6;
+  --sidebar-border: #2a2d27;
+  --sidebar-ring: #ff5a1f;
+
+  --robot-blue: #60a5fa;
+  --robot-orange: #ff7a45;
+  --robot-green: #a3e635;
+  --robot-purple: #a78bfa;
+  --robot-red: #f87171;
+  --robot-teal: #2dd4bf;
+  --robot-pink: #f472b6;
+  --robot-cyan: #22d3ee;
+  --robot-yellow: #facc15;
+  --status-completed: #c7f36a;
+  --status-pending: #ffb000;
+  --status-failed: #ff6b5b;
+}

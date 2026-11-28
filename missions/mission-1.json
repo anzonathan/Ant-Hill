@@ -1,0 +1,25 @@
+{
+  "format": "anthill-mission",
+  "version": 1,
+  "name": "Mission 1",
+  "saved_at": "2026-11-28T00:32:06+00:00",
+  "run_id": "ecdbd8b63b66",
+  "config": {
+    "world": {
+      "width": 12.0,
+      "height": 8.0,
+      "resolution": 0.25,
+      "circles": [],
+      "rects": []
+    },
+    "agents": 4,
+    "embodiment": "point",
+    "seed": 42,
+    "goal_tol": 0.15,
+    "collision_mode": "slide",
+    "backend": "sim2d"
+  },
+  "commands": [],
+  "checkpoints": [],
+  "end_step": 15077
+}

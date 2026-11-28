@@ -4,6 +4,18 @@
 
 ### Fixed
 
+- **MuJoCo range scans** (`MuJoCoBackend.get_observation`, `anthill/backends/mujoco_backend.py`).
+  It had three bugs:
+  - It crashed with `mj_ray(): incompatible function arguments`, because the call left
+    out the `geomid` output array that mujoco 3.1.x requires and unpacked a tuple that
+    mj_ray no longer returns.
+  - Ranges were in multiples of a 6 m ray vector instead of metres. The ray now uses a
+    unit direction.
+  - Every ray hit the robot's own base and read 0.15 m. The ray now excludes the root
+    body and steps past the robot's child bodies.
+
+  Point-robot and LeKiwi ranges now match `sim2d` on all 16 rays, and
+  `test_milestone6_mujoco` passes.
 - **Robots stuck against each other.** Two ants on crossing paths (for example `ant_4` and
   `ant_5` swapping sides) pushed against each other until their navigation timed out,
   because A* ignores other robots. A chat `move_robot` re-plan then routed the ant
@@ -38,6 +50,7 @@
 ### Documented
 
 - README: CPU-only latency and model options. MuJoCo demo launch (`mjpython`).
-- Architecture doc: robot-aware replanning and prompt compaction. The MuJoCo `mj_ray`
-  known issue: `get_observation` fails on mujoco 3.1.x, and `anthill run` supports only
-  `sim2d`.
+- Architecture doc: robot-aware replanning and prompt compaction. How MuJoCo range scans
+  work, and that `anthill run` supports only `sim2d`.
+- README: the `mjpython` libpython workaround, and repairing the venv after renaming the
+  project folder.

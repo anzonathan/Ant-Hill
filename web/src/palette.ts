@@ -1,8 +1,9 @@
-// Colors for the canvas, resolved from Astryx tokens so they follow the theme and dark mode.
+// Colors for the canvas, resolved from the Anthill theme tokens (src/styles/anthill-theme.css)
+// so they follow light and dark mode.
 
 import {useEffect, useState} from 'react';
 
-/** Robot hues, shared with the agent list (`<Icon color=...>`) so both match. */
+/** Robot hues, shared with the agent list (`--robot-<hue>`) so both match. */
 export const ROBOT_HUES = [
   'blue',
   'orange',
@@ -21,18 +22,18 @@ export function robotHue(index: number): RobotHue {
 }
 
 const TOKENS = {
-  background: '--color-background-surface',
-  grid: '--color-border',
-  boundary: '--color-border-emphasized',
-  obstacle: '--color-background-muted',
-  obstacleEdge: '--color-border-emphasized',
-  text: '--color-text-primary',
-  textMuted: '--color-text-secondary',
-  accent: '--color-accent',
-  pending: '--color-warning',
-  completed: '--color-success',
-  failed: '--color-error',
-  error: '--color-error',
+  background: '--background',
+  grid: '--border',
+  boundary: '--input',
+  obstacle: '--muted',
+  obstacleEdge: '--muted-foreground',
+  text: '--foreground',
+  textMuted: '--muted-foreground',
+  accent: '--primary',
+  pending: '--status-pending',
+  completed: '--status-completed',
+  failed: '--status-failed',
+  error: '--destructive',
 } as const;
 
 export type Palette = Record<keyof typeof TOKENS, string> & {
@@ -51,13 +52,13 @@ function readPalette(probe: HTMLElement): Palette {
     Object.entries(TOKENS).map(([key, token]) => [key, resolve(probe, token)]),
   ) as Record<keyof typeof TOKENS, string>;
   const robots = Object.fromEntries(
-    ROBOT_HUES.map(hue => [hue, resolve(probe, `--color-icon-${hue}`)]),
+    ROBOT_HUES.map(hue => [hue, resolve(probe, `--robot-${hue}`)]),
   ) as Record<RobotHue, string>;
   probe.style.color = saved;
   return {...base, robots, font: getComputedStyle(probe).fontFamily};
 }
 
-/** Resolves token colors against `probe`, refreshing when the OS color scheme flips. */
+/** Resolves token colors against `probe`, refreshing when the theme (class or OS scheme) flips. */
 export function usePalette(probe: HTMLElement | null): Palette | null {
   const [palette, setPalette] = useState<Palette | null>(null);
   useEffect(() => {
@@ -66,7 +67,13 @@ export function usePalette(probe: HTMLElement | null): Palette | null {
     update();
     const media = window.matchMedia('(prefers-color-scheme: dark)');
     media.addEventListener('change', update);
-    return () => media.removeEventListener('change', update);
+    // next-themes toggles the `dark` class on <html>.
+    const observer = new MutationObserver(update);
+    observer.observe(document.documentElement, {attributes: true, attributeFilter: ['class', 'style']});
+    return () => {
+      media.removeEventListener('change', update);
+      observer.disconnect();
+    };
   }, [probe]);
   return palette;
 }

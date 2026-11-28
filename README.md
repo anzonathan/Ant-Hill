@@ -15,8 +15,11 @@ uv run mjpython examples/mujoco_lekiwi_demo.py
 # If mjpython fails with "Library not loaded: @rpath/libpython3.12.dylib" (uv-managed
 # Python keeps libpython outside the venv), link it into the venv once:
 ln -sf "$(uv run python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')/libpython3.12.dylib" .venv/
-# Note: `anthill run` and the web app support only sim2d. MuJoCo range observations
-# (`get_observation`) currently fail on mujoco 3.1.x; see docs/ANTHILL_ARCHITECTURE.md.
+# `anthill run` and the web app run sim2d or MuJoCo (`--backend mujoco`, or pick it in the
+# Mission tab). On macOS, start with mjpython to also get the MuJoCo 3D window:
+#   uv run mjpython -m anthill.cli run --web --llm
+# After moving or renaming the project folder, the venv's scripts (mjpython, pytest) keep
+# the old path: run `deactivate`, then `uv sync --dev --extra mujoco --reinstall`.
 
 # LLM chat (`--web --llm`) and LLMQueen need no extra: `openai` is a core dependency.
 # Default: Ollama at http://localhost:11434 with ibm/granite4:3b (ollama pull ibm/granite4:3b).
@@ -33,9 +36,9 @@ uv run pytest
 ## Web App (FastAPI + React)
 
 `anthill run --web` starts a FastAPI server (`anthill/server.py`, run by Uvicorn) that
-serves the React frontend in `web/`. The UI is built with the
-[Astryx](https://www.npmjs.com/package/@astryxdesign/core) design system and the
-`neutral` theme. Build the frontend once, and again after you change it (Node 20+ and pnpm 10):
+serves the React frontend in `web/`. The UI is built with
+[shadcn/ui](https://ui.shadcn.com) on Tailwind CSS v4, styled with the Anthill brand theme
+(`web/src/styles/anthill-theme.css`). Build the frontend once, and again after you change it (Node 20+ and pnpm 10):
 
 ```bash
 pnpm -C web install
@@ -53,8 +56,9 @@ pnpm -C web dev                                # terminal 2, open the printed UR
 API: `GET /api/state`, `WS /api/ws` (live state push), `POST /api/world` (map editor),
 `POST /api/chat/stream` (streamed operator chat), `GET /api/tasks[/{id}]` (task replay),
 `POST /api/chat`, `GET /api/llm-status`, `GET /api/llm-models` (models the provider offers),
-`POST /api/llm-model` (switch the chat's model), `GET /api/health`. Interactive docs are at
-`/api/docs`.
+`POST /api/llm-model` (switch the chat's model), `GET`/`POST /api/robot-models` (list and
+upload robot models), `POST /api/teleop` (keyboard driving), `GET /api/health`. Interactive
+docs are at `/api/docs`.
 Frontend conventions (template-first, no raw `<div>`, tokens over hex) are in
 `web/AGENTS.md`. Check them with `pnpm -C web doctor`.
 
@@ -166,6 +170,76 @@ deterministic, so replaying the commands reproduces the run exactly. To jump to 
 the server re-simulates from the nearest keyframe, a copy of the session it keeps every
 250 steps, so a jump takes well under a second. The format is described in
 `anthill/mission.py`; the runner is `anthill/session.py`.
+
+## MuJoCo Sessions From the Web App
+
+The Mission tab's **New session** form picks everything a run needs:
+
+| Field | Choices |
+|---|---|
+| Simulator | **2D** (fast kinematics) or **MuJoCo** (3D physics, up to 8 robots) |
+| Robots | how many to spawn |
+| Robot model | robots with a tuned profile (LeKiwi; MasterPi once `assets/masterpi/masterpi.urdf` exists), any URDF or MJCF found under `assets/`, uploaded models, and the simple 2D shapes |
+| Add a robot model | upload a `.urdf` (or MJCF `.xml`) together with its `.stl`/`.obj` meshes |
+| LLM | the model the chat operator uses (same as the chat header picker) |
+
+A MuJoCo session runs the physics headless inside the server, so mission keyframes and
+replay work as in 2D (a MuJoCo mission replays to identical poses). The web canvas shows
+the robots top-down, and a native **MuJoCo 3D window** opens on the machine running
+Anthill. On macOS that window needs `mjpython`:
+
+```bash
+uv run mjpython -m anthill.cli run --web --llm                 # 2D first; switch in the UI
+uv run mjpython -m anthill.cli run --web --llm --backend mujoco --embodiment lekiwi --agents 2
+```
+
+Started with plain `python`, everything works except the window, and the Mission tab
+says how to get it. `--no-mujoco-window` turns it off. Closing the window keeps it closed
+until the next session.
+
+**Robot models** (`anthill/robots.py`). A URDF describes a robot's shape, not its drive
+type or speed limits, so models come in three kinds:
+
+- **Profiles** (`lekiwi`, `masterpi`): hand-written drive type, speeds, footprint and joint
+  names, plus the URDF in `assets/<name>/`.
+- **URDF models** (`urdf:<path under assets>`): any other `.urdf` or MJCF `.xml` under
+  `assets/`, including uploads in `assets/uploads/<name>/`. They get a generic omni-drive
+  profile (0.5 m/s, 1.5 rad/s). The footprint is measured from the compiled model, arms
+  included, so it errs on the large side (LeKiwi: 0.26 m measured vs 0.18 m hand-set).
+- **Simple shapes** (`point`, `kiwi`, `diff`, `mecanum`): no mesh; MuJoCo shows a sphere.
+
+Uploads are checked before they are kept: one model file, allowed extensions only,
+60 MB at most, and MuJoCo must compile it. A failed upload stores nothing. File names
+lose their folders, because MuJoCo's URDF loader finds meshes by file name.
+
+Building a scene compiles each URDF once (cached), so 4 LeKiwi robots start in about
+3.5 s; a 50 Hz tick then takes about 3–7 ms on an Intel i7-7700HQ.
+
+## Keyboard Control
+
+Drive any robot yourself, in 2D or MuJoCo. One key layout (`anthill/control/teleop.py`):
+
+| Keys | Action |
+|---|---|
+| W / ↑, S / ↓ | forward, backward |
+| A / D | sideways (turns robots that cannot strafe) |
+| Q / ←, E / → | turn left, right |
+| Shift | full speed (default half) |
+| Space | stop |
+
+- **Web app:** open the **Drive** tab, pick a robot, switch **Keyboard control** on. Keys act
+  while held, and are ignored while you type in a text field (such as the chat). If the
+  browser stops reporting keys for 0.5 s (tab hidden, connection lost), the robot stops.
+- **MuJoCo window:** click the window and press keys. MuJoCo reports presses only, so each
+  press changes speed by 25 % and the robot keeps it until the next press; Space stops,
+  Tab or 1–9 picks the robot.
+- **Standalone MuJoCo:** `uv run mjpython examples/mujoco_teleop.py --robots 2`.
+
+Driving a robot cancels its task; a chat `move_robot` or `stop_robot` takes it back. Only
+changes in what you press are recorded (`drive_robot` commands), so missions stay small and
+a keyboard-driven run replays exactly. `drive_robot` is not an LLM tool: the chat cannot
+call it. Recorded driving is also the raw material for imitation-learning demos (see
+`docs/research/2026-11-28-vla-plan.md`).
 
 ## LLM Operator Chat
 

@@ -157,9 +157,63 @@ export async function fetchLlmModels(): Promise<LlmModels> {
   return data;
 }
 
-/** Switches the chat to `model` for the next message. */
+export const LLM_MODEL_EVENT = 'anthill:llm-model';
+
+/** Switches the chat to `model` for the next message, and tells every picker. */
 export async function setLlmModel(model: string): Promise<void> {
   await postJson('/api/llm-model', {model});
+  window.dispatchEvent(new CustomEvent<string>(LLM_MODEL_EVENT, {detail: model}));
+}
+
+/** A robot model a session can spawn (see anthill/robots.py). */
+export type RobotModel = {
+  id: string;
+  label: string;
+  kind: 'builtin' | 'profile' | 'discovered' | 'uploaded';
+  path: string | null;
+  description: string;
+};
+
+/** Robot models from `GET /api/robot-models`; `refresh()` re-reads after an upload. */
+export function useRobotModels() {
+  const [models, setModels] = useState<RobotModel[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [version, setVersion] = useState(0);
+  useEffect(() => {
+    let isClosed = false;
+    fetch('/api/robot-models', {cache: 'no-store'})
+      .then(res => res.json() as Promise<{models: RobotModel[]}>)
+      .then(data => {
+        if (isClosed) return;
+        setModels(data.models);
+        setError(null);
+      })
+      .catch((err: unknown) => {
+        if (!isClosed) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      isClosed = true;
+    };
+  }, [version]);
+  return {models, error, refresh: () => setVersion(v => v + 1)};
+}
+
+async function toBase64(file: File): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+/** Uploads a URDF/MJCF and its meshes; the server compiles it before keeping it. */
+export async function uploadRobotModel(name: string, files: File[]): Promise<RobotModel> {
+  const payload = await Promise.all(
+    files.map(async file => ({name: file.name, data: await toBase64(file)})),
+  );
+  const reply = await postJson('/api/robot-models', {name, files: payload});
+  return reply.model as RobotModel;
 }
 
 /** Polls `/api/llm-status` every 10 s. */
